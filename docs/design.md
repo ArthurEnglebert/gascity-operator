@@ -207,7 +207,7 @@ The API group below, `gascity.com`, is a placeholder: **the group name and the
 | `versions.gc` | string, optional | If set, compared with what the running binary reports (`/health` `version`, `huma_handlers_supervisor.go:286`) and a condition is raised on drift. **Not available before stage 4**: until the API is reachable from the operator (§7.6) the operator cannot read `/health` (no Service, no `pods/exec`, §7.4). Informational: the image decides what runs. |
 | `versions.bd` | — | **Dropped.** `/health` does not report the `bd` version (`huma_handlers_supervisor.go:40-46`), so there is nothing to compare it with. The `bd` version is whatever `image` contains; tag the image accordingly. |
 | `source` | object | Seed for the city directory, applied **once** (§7.5). One of `git{url, ref, path, credentialsSecretRef}`, `configMap{name}`, `existing{}` (adopt a populated volume — the migration path). |
-| `persistence.accessMode` | `ReadWriteOncePod` (default) \| `ReadWriteOnce` \| `ReadWriteMany` | `ReadWriteOncePod` (stable since Kubernetes 1.29, needs a CSI driver) makes the volume itself enforce at-most-one (§8.3, §8.4). |
+| `persistence.accessMode` | `ReadWriteOncePod` (default) \| `ReadWriteOnce` \| `ReadWriteMany` | `ReadWriteOncePod` (stable since Kubernetes 1.29, needs a CSI driver) limits a volume to one **Pod object** at a time, enforced by the scheduler and kubelet from the Pod objects in the API. It is a guard against two Pods on one claim, **not a fence for a lost node** (§8.4). |
 | `persistence.size`, `.storageClassName`, `.existingClaim` | | One claim, three `subPath`s (§9). `existingClaim` adopts a claim that already holds a city. |
 | `store.dolt.mode` | `External` \| `Managed` | |
 | `store.dolt.external` | `{host, port, database, credentialsSecretRef}` | Secret keys `user`, `password`. `database` is the store identity (the provider refuses a hosted endpoint without it, `pod.go:397-398`); if omitted it is read from the city's beads configuration (`.beads/config.yaml` of the city directory) and the `City` is `Failed` if neither exists. The supervisor gets `GC_DOLT_HOST`/`GC_DOLT_PORT` as plain values and the credentials **from the Secret by `secretKeyRef`**; a non-loopback host is projected into agent Pods (`pod.go:366-395`), and **the credentials must reach agent Pods by `agents.secretEnv` too, not by copy** (§12). |
@@ -341,7 +341,7 @@ reparent to `gc`; rationale in `Dockerfile.controller:52-61`) and
 | `GC_HOME` | `/gc-home` (volume) | registry, `supervisor.toml`, `secrets.env` live here (`internal/supervisor/config.go`, `cmd_supervisor_lifecycle.go:1923`) |
 | `GC_SUPERVISOR_PRESERVE_SESSIONS_ON_SIGNAL` | `1` | SIGTERM stops the supervisor but leaves agent sessions running (`cmd_supervisor.go:325,454-458`); the next supervisor adopts them |
 | `GC_DOLT_HOST` / `GC_DOLT_PORT` / `GC_DOLT_USER` / `GC_DOLT_PASSWORD` | from `store.dolt` | §6.2 |
-| `GC_K8S_NAMESPACE`, `GC_K8S_IMAGE`, `GC_K8S_SERVICE_ACCOUNT`, `GC_K8S_PREBAKED`, `GC_K8S_{CPU,MEM}_{REQUEST,LIMIT}`, `GC_K8S_PRIORITY_CLASS_NAME`, `GC_K8S_NODE_SELECTOR`, `GC_K8S_TOLERATIONS`, `GC_K8S_AFFINITY`, `GC_K8S_RUN_AS_*`, `GC_K8S_FS_GROUP` | from `spec.agents` | Provider settings (`provider.go:90-106`; `config.go:2026-2065`). Env overrides TOML, so the `City` is authoritative for where and how agent Pods run; those keys in `city.toml` are ignored. |
+| `GC_K8S_NAMESPACE`, `GC_K8S_IMAGE`, `GC_K8S_SERVICE_ACCOUNT`, `GC_K8S_PREBAKED`, `GC_K8S_{CPU,MEM}_{REQUEST,LIMIT}`, `GC_K8S_PRIORITY_CLASS_NAME`, `GC_K8S_NODE_SELECTOR`, `GC_K8S_TOLERATIONS`, `GC_K8S_AFFINITY`, `GC_K8S_RUN_AS_*`, `GC_K8S_FS_GROUP` | from `spec.agents` | Provider settings (`provider.go:62-65,225-237` for the scheduling keys, `provider.go:90-106` for the others; `config.go:2026-2065`). Env overrides TOML, so the `City` is authoritative for where and how agent Pods run; those keys in `city.toml` are ignored. |
 | `GC_SESSION` | *not set* | The session provider is city configuration (`[session] provider`), not an operator concern |
 | `GC_DISABLE_USAGE_METRICS` | passthrough only if the user sets it in `supervisor.env` | |
 
@@ -376,7 +376,7 @@ required, `:1686-1693`).
 |---|---|---|---|
 | **startup** | `GET /health` → 2xx | The supervisor's HTTP listener is up | `/health` is registered at supervisor scope (`huma_handlers_supervisor.go:210`) and answers `"ok"` unconditionally (`:285`), including while the city is still starting (its `startup` block says `ready:false`, `:267-282`). It passes within seconds, long before the city opens, so it bounds nothing about the city; its job is only to hold liveness back until the process listens (a generous `failureThreshold` suffices). |
 | **readiness** | `GET /v0/city/<cityName>/health` → 2xx | The city is **open** | City-scoped routes answer 404 `city not found or not running` until the city runtime exists (`city_scope.go:47-53,75-78`; `supervisor.go:474-481`); the per-city `/health` (`supervisor_city_routes.go:39`, `handler_status.go:1457`) then returns 200. With `curl -f` a 404 is a failed probe, which is exactly "not ready". |
-| **liveness** | `GET /health` → 2xx, `failureThreshold` × period ≈ 3 min | The supervisor process still answers | Mirrors the "muet" rule of the hand-written guard (silent for 3 min → restart). It is **independent of Dolt and of city state**: a closed city must not restart the supervisor, because a start-up legitimately takes 12 min and because, with Dolt down, the supervisor retries by itself. |
+| **liveness** | `GET /health` → 2xx, `failureThreshold` × period ≈ 3 min | The supervisor process still answers | Mirrors the rule of the hand-written guard: silent for 3 min → restart. It is **independent of Dolt and of city state**: a closed city must not restart the supervisor, because a start-up legitimately takes 12 min and because, with Dolt down, the supervisor retries by itself. |
 
 **Start-up budget.** `supervisor.startupBudget` is *not* a probe budget (the
 start-up probe above passes in seconds, and a failed readiness probe triggers
@@ -404,6 +404,11 @@ binary report it itself is G1: today the per-city `/health` is constant, and
 `/status` surfaces a store failure only as `partial_errors` inside a 200 body
 (`handler_status.go:562-571`), computed by a closed-history scan cached for 3 min
 (`store_health.go:14-17`) — neither is usable as a probe.
+
+*Why not `/readiness`?* `/v0/readiness` and `/v0/city/{name}/readiness` exist
+(`huma_handlers_supervisor.go:211`, `supervisor_city_routes.go:47`) but describe
+the readiness of **providers** (`handler_provider_readiness.go`), not of the
+city; they are not an "is the city open" signal.
 
 **Honest limits of stage 1:** readiness says "the city runtime exists", not "the
 city can read a bead"; the supervisor's start-up *phase* is not visible to the
@@ -481,8 +486,10 @@ done by the city itself, or by `gc reload`/a PR to the seed repository followed
 by whatever the team does today. A declarative "re-seed" is an open question
 (Q6).
 
-How a seeded directory becomes a *registered* city is **not established
-(unverified, G14)**: `gc init --from` copies an example city (`cmd_init.go:434`)
+(`POST /v0/city` — "scaffold + register", `huma_handlers_supervisor.go:212-214,389-396`
+— *creates* a new city; it does not adopt an existing directory, so it is not
+the seed path.) How a seeded directory becomes a *registered* city is **not
+established (unverified, G14)**: `gc init --from` copies an example city (`cmd_init.go:434`)
 and `--no-start` skips registration (`:451`), while `gc register` "starts the
 supervisor if needed" (`cmd_register.go:33`). Stage 1 must prove one
 non-interactive sequence (`gc init --no-start` + a registry write, or
@@ -586,7 +593,7 @@ stage-2 test.
    new Pod.
 
 The operator never changes the image on its own; `versions.gc` only detects drift (from stage 4).
-Rollback is changing `spec.image` back. A schema or on-disk migration done by a
+Rollback is changing `spec.image` back — **but** a StatefulSet whose new revision never becomes Ready does not roll back by itself: after restoring `spec.image` the stuck Pod must be deleted by hand (the operator never does it for the update path). A schema or on-disk migration done by a
 newer `gc` is not undone by that — the upgrade note must say so, and `suspend`
 plus a volume snapshot (§9) is the safe precaution.
 
@@ -604,16 +611,40 @@ second node until detached.
   an admin deletes the node/Pod. Safe, slow, and loud.
 - `recovery.nodeLoss: ForceDeleteAfter{10m}`: after the node has been
   `NotReady` for the given time, the operator force-deletes the supervisor Pod.
-  **Risk:** if the node is partitioned but alive, the old supervisor keeps
-  running while the new one starts. `ReadWriteOncePod` (CSI-enforced) makes the
-  second mount fail instead — the reason it is the default access mode; with
-  `ReadWriteMany` this setting is a split-brain risk and the operator refuses
-  that combination.
+  **Risk, and what does *not* protect against it.** If the node is partitioned
+  but alive, the old supervisor keeps running while the new one starts.
+  `ReadWriteOncePod` does **not** prevent that: it is enforced from the Pod
+  objects in the API, and once the old Pod is force-deleted nothing counts it
+  any more. What is left is the volume's attach logic (multi-attach errors, or a
+  forced detach after a delay depending on version and flags), and nothing
+  fences the storage of a node that is cut off but alive. **No safety guarantee
+  is claimed for this setting**; it is documented as "may split-brain on a
+  partitioned live node". With `ReadWriteMany` the risk is direct and the
+  operator refuses the combination.
+- **The Kubernetes mechanism made for this case** is the *non-graceful node
+  shutdown* procedure: an administrator who has **confirmed the node is
+  really off** adds the taint `node.kubernetes.io/out-of-service` (`NoExecute`),
+  which makes the control plane delete the Pods and detach the volumes
+  immediately. The operator does **not** apply it (a human, or a fencing system,
+  decides the node is dead); it reports `Degraded` reason `NodeUnreachable` and
+  its message names that taint. `ForceDeleteAfter` is therefore the
+  convenience for people who accept the risk; `Wait` plus the taint is the safe
+  path.
 
 Agent Pods on the lost node follow Kubernetes rules: they are bare Pods with
-`RestartPolicy: Never` (`pod.go:646`), so they are never rescheduled; `gc`
-notices the session is gone (it lists Running Pods only, `provider.go:980`) and
-starts a replacement. The dead Pod object remains (P3) → §8.5.
+`RestartPolicy: Never` (`pod.go:646`), so they are never rescheduled. **What `gc`
+does about them is not established.** A Pod on an unreachable node keeps
+`status.phase=Running` in the API (the node controller only flips the `Ready`
+condition), then stays `Terminating` after eviction, so the provider's
+`status.phase=Running` listing (`provider.go:980`) does **not** drop it.
+`IsRunning` fails on the exec (`provider.go:658-667`) but
+`ObserveLivenessWithError` refuses to read an exec failure as absence
+(`:670-672`). Whether `gc` starts a replacement, waits, or keeps counting the
+dead Pod as alive **(unverified, U10)** is a **stage-2 kind test** (cordon and
+stop the kind node, observe `gc`). Pods stuck in `Terminating` on a gone node
+are not reached by the sweep either (§8.5): what removes them is deleting the
+`Node` object (the pod garbage collector then deletes the orphaned Pods) or the
+`out-of-service` taint of §8.4. The operator does neither on its own.
 
 ### 8.5 Cleaning up terminated agent Pods
 
@@ -632,7 +663,9 @@ The operator's sweep, per `City`:
   the time since the newest container `state.terminated.finishedAt`, falling
   back to `status.startTime`, then `creationTimestamp` (an evicted Pod has no
   terminated container).
-- Delete with a UID precondition. Never touch `Pending`/`Running`/`Terminating`.
+- Delete with a UID precondition. Never touch `Pending`/`Running`/`Terminating`
+  (a `Terminating` Pod on a lost node is the node-loss case of §8.4, not a
+  sweep case).
 - Record the count in `status.agents.sweptTotal` and emit an Event with the Pod
   names only.
 
@@ -827,7 +860,7 @@ read; **(unverified)** is what we did not.
 | **G11** | Keep widening remote-city support in the CLI | `remote_target.go:136`; the operator avoids needing it by using the HTTP API |
 | **G12** | Document (or expose a metric for) supervisor memory as a function of sessions | P5 is anecdotal; no code explanation offered |
 | **G13** | Let the provider mount a persistent volume for a session (needed for `mayor.mode: AgentPod`) | agent Pods are staged/`emptyDir` (`provider.go:261-490`); **(unverified)** whether an existing knob covers it |
-| **G14** | A supported non-interactive way to register a city with a not-yet-running supervisor (or let `supervisor run` take a city path) | `cmd_register.go:22-33` "starts the supervisor if needed"; `cmd_init.go:451` |
+| **G14** | A supported non-interactive way to register a city with a not-yet-running supervisor (or let `supervisor run` take a city path) | `cmd_register.go:22-33` "starts the supervisor if needed"; `cmd_init.go:451`; `POST /v0/city` scaffolds a *new* city (`huma_handlers_supervisor.go:212-214,389-396`), it does not adopt one |
 | **G15** | Fix `contrib/k8s/Dockerfile.controller` to run the supported entrypoint | its `CMD` execs `gc start --foreground` (`:67-75`), described as the legacy standalone controller (`cmd_start.go:459,562`) |
 | **G16** | Per-phase timestamps in `/v0/cities` (`phases_completed` is names only) | `supervisor.go:21-29`; lets `startupBudget` be tuned from data |
 | **G17** | Let the in-city client keep working when write-auth is on (loopback/trusted-peer exemption, or an in-Pod grant source) | `internal/api/writeauth.go:16-27`: the in-city client mints no grant and is refused with 401 |
@@ -874,7 +907,7 @@ small and uses the stock `gc`.
 | Stage | Delivers | Test on kind |
 |---|---|---|
 | **1 — `City` and a correct supervisor** | CRD, controller skeleton; `City` → StatefulSet (1), PVC, ServiceAccounts/Roles, headless Service; `Managed` and `External` Dolt; seed from `configMap`/`existing`; exec probes (§7.3); `StoreReachable` condition; `City.status` | apply a `City`; Pod becomes Ready only when the city is open (404 → 200 on `/v0/city/<cityName>/health`); block Dolt → `StoreReachable=False`, Pod **not** restarted; kill the Pod → comes back on the same volume; delete → PVC retained |
-| **2 — Sweep, upgrade, admission** | dead-Pod sweep (§8.5); image update with preserved sessions (§8.3); `git` seed; webhook rejecting a second City per namespace; Helm chart | create Failed agent Pods → swept after TTL, Running untouched; update `spec.image` → one supervisor at all times, sessions adopted; confirm the sweep need empirically (no sweeper in provider) |
+| **2 — Sweep, upgrade, admission** | dead-Pod sweep (§8.5); image update with preserved sessions (§8.3); `git` seed; webhook rejecting a second City per namespace; Helm chart | create Failed agent Pods → swept after TTL, Running untouched; stop the kind node under a running agent Pod and record what `gc` does (U10); update `spec.image` → one supervisor at all times, sessions adopted; confirm the sweep need empirically (no sweeper in provider) |
 | **3 — Mayor recovery (in-Pod)** | wake + note once per Pod instance via the smallest sidecar; `MayorAwake` | restart the Pod: mayor woken once, note delivered once; second restart again once |
 | **4 — API control plane** | non-loopback bind, `allow_mutations`, then write-auth key, operator-signed grants, a Pod-side grant path for in-Pod clients (§7.6 a) or G17, `NetworkPolicy`; wake/note over the API; `startupPhase`, `supervisor.version` and `VersionInSync` in status | same as 3 without the sidecar; wrong key → refused; second City gets its own key; **with write-auth on, the mayor's in-Pod CLI mutation still succeeds (or the stage stays operator-only)** |
 | **5 — Backup, restore, `AgentPod` mayor** | snapshot schedule; `CityRestore` if needed; `mayor.mode: AgentPod` behind G13 | snapshot → delete → restore; mayor survives a supervisor restart |
@@ -934,6 +967,8 @@ report-emitting shape.
   does not reach `rig add` (G9); whether the credential matcher ignores ports (G10).
 - U8. Whether a city snapshot taken while live is restorable (§9).
 - U9. `GetLastActivity` parity (G6).
+- U10. What `gc` does with agent Pods on a lost node, which stay `Running` or
+  `Terminating` in the API (§8.4); added to the stage-2 kind test.
 - Q5. Should `City` accept `mayor.mode: AgentPod` in `v1alpha1` already, as a
   rejected-value enum, to avoid a later schema break?
 - Q6. A declarative re-seed of the city directory (§7.5)?
