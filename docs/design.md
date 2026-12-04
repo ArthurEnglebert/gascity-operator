@@ -210,7 +210,7 @@ The API group below, `gascity.com`, is a placeholder: **the group name and the
 | `persistence.accessMode` | `ReadWriteOncePod` (default) \| `ReadWriteOnce` \| `ReadWriteMany` | `ReadWriteOncePod` (stable since Kubernetes 1.29, needs a CSI driver) makes the volume itself enforce at-most-one (§8.3, §8.4). |
 | `persistence.size`, `.storageClassName`, `.existingClaim` | | One claim, three `subPath`s (§9). `existingClaim` adopts a claim that already holds a city. |
 | `store.dolt.mode` | `External` \| `Managed` | |
-| `store.dolt.external` | `{host, port, credentialsSecretRef}` | Secret keys `user`, `password`. Becomes `GC_DOLT_HOST`/`GC_DOLT_PORT`/`GC_DOLT_USER`/`GC_DOLT_PASSWORD` of the supervisor; a non-loopback host is projected unchanged into agent Pods (`pod.go:366-395`). |
+| `store.dolt.external` | `{host, port, database, credentialsSecretRef}` | Secret keys `user`, `password`. `database` is the store identity (the provider refuses a hosted endpoint without it, `pod.go:397-398`); if omitted it is read from the city's beads configuration (`.beads/config.yaml` of the city directory) and the `City` is `Failed` if neither exists. The supervisor gets `GC_DOLT_HOST`/`GC_DOLT_PORT` as plain values and the credentials **from the Secret by `secretKeyRef`**; a non-loopback host is projected into agent Pods (`pod.go:366-395`), and **the credentials must reach agent Pods by `agents.secretEnv` too, not by copy** (§12). |
 | `store.dolt.managed` | `{image, storage{size,class}, resources, maxConnections}` | Operator-owned Dolt StatefulSet + Service, shaped like `contrib/k8s/dolt-statefulset.yaml`. |
 | `agents` | object | Settings of the agent Pods the provider creates: `image`, `prebaked`, `resources{requests,limits}`, `priorityClassName`, `nodeSelector`, `tolerations`, `affinity`, `podSecurity{runAsUser,runAsGroup,fsGroup}`, `secretEnv[]`, `secretMounts[]`. Projected to `GC_K8S_*` variables (`config.go:2026-2065`; env wins over TOML). |
 | `agents.cleanup` | `{failedPodTTL: 1h, succeededPodTTL: 10m}` | §8.5. |
@@ -237,7 +237,7 @@ status:
     startupPhase: running # from the supervisor's own phase list once G2 exists; empty before
     version: v1.6.0       # as reported by /health; empty until stage 4 (§6.2 versions.gc)
   store:
-    reachable: true       # the operator's own TCP/MySQL connect, not the supervisor's claim
+    reachable: true       # the operator's own TCP connect to the Dolt port, not the supervisor's claim
     lastCheckedAt: "…"
   mayor:
     wokenForPodUID: 6d3c…
@@ -369,7 +369,8 @@ reparent to `gc`; rationale in `Dockerfile.controller:52-61`) and
 Everything below uses the stock binary. `curl` is in the base image
 (`Dockerfile.base:62,162`). Probes are `exec` probes against loopback because
 the supervisor binds loopback by default and a non-loopback bind turns the API
-read-only unless write-auth is configured (`cmd_supervisor.go:1665-1672,1686-1693`).
+read-only unless `allow_mutations` is set (`cmd_supervisor.go:1665-1672`; write-auth is then
+required, `:1686-1693`).
 
 | Probe | Command (against `127.0.0.1:8372`) | Meaning | Why this signal |
 |---|---|---|---|
@@ -387,9 +388,17 @@ P2 measured 3.5–12 min) the `City` gets condition `Degraded` with reason
 the 4–7 min adoption. The condition clears when the city opens. With G2/G16 the
 operator can additionally report *which* phase it is stuck in (stage 4).
 
-**Dolt.** The operator opens its own TCP/MySQL connection to the configured
-Dolt endpoint every 30 s and sets `StoreReachable`. This is the guard the
-hand-written deployment had to write (P1). It **never** restarts the supervisor
+**Dolt.** The operator opens a plain **TCP connection** to the configured Dolt
+host and port every 30 s and sets `StoreReachable`. It does **not** authenticate:
+a MySQL login needs the Dolt password, and the operator never reads the value of
+a Secret (§11, §12). The honest limit: a TCP connect proves the port answers
+(the P1 case, traffic blocked, is caught), not that the database is readable,
+the credentials valid or the schema intact. A deeper check belongs in `gc`
+itself (G1). If a user wants it in the operator anyway, that is a separate,
+explicit choice: the operator would read the Dolt Secret, and §11, §12 and the
+RBAC (§7.4) would have to say so. The operator's egress to Dolt is allowed in
+the per-city `NetworkPolicy` (§11). This is the guard the hand-written
+deployment had to write (P1), in its weakest useful form. It **never** restarts the supervisor
 and never changes `Ready`; it sets a condition and emits an Event. Making the
 binary report it itself is G1: today the per-city `/health` is constant, and
 `/status` surfaces a store failure only as `partial_errors` inside a 200 body
@@ -425,13 +434,36 @@ only need TCP access to Dolt — no K8s API access needed". The operator creates
 ServiceAccount with `automountServiceAccountToken: false` and **no Role**, unless
 the provider is shown to need the token **(unverified)**.
 
-**The operator's own** ClusterRole: manage `City` and its status/finalizers;
-create/update/delete StatefulSets, Services, PVCs, ServiceAccounts, Roles,
-RoleBindings, NetworkPolicies, ConfigMaps, Secrets (*only* the ones it creates,
-by label) **in namespaces that hold a `City`**; get/list/watch/delete agent Pods
-(§8.5). It cannot grant what it does not hold: it holds `pods/exec` only because
-the supervisor Role it creates includes it (Kubernetes' RBAC escalation rule),
-and the operator itself never execs into a Pod.
+**The operator's own** ClusterRole. Kubernetes RBAC cannot express some of what
+a first draft wants, so the real rules are:
+
+- `City` and its `status`/`finalizers`: all verbs.
+- StatefulSets, Services, PVCs, ServiceAccounts, RoleBindings, NetworkPolicies,
+  ConfigMaps, CronJobs: create/get/list/watch/update/patch/delete.
+- **No `Role` verbs for pod permissions, and no `pods/exec`.** RBAC's escalation
+  rule would force the operator to hold every permission of any Role it creates
+  (so it would hold `pods/exec`). Instead the **chart ships a ClusterRole
+  `gascity-supervisor`** (the narrowed rules of the supervisor above) and a
+  ClusterRole `gascity-agent`, and the operator is granted the **`bind`** verb on
+  `clusterroles`, restricted by `resourceNames` to exactly those two. It then
+  creates namespaced **RoleBindings** to them without holding their rules. §12's
+  "no `pods/exec`" is then literally true.
+- **Secrets.** RBAC cannot restrict by label: `create`, `list` and `watch` cannot
+  be narrowed by `resourceNames` or selector, and `resourceNames` applies only to
+  `get`/`update`/`delete`. The operator creates **one Secret per city, with a
+  name it chooses** (`<city>-write-key`, stage 4), so it needs `create` on
+  `secrets` (unrestricted in kind, one named object per city in practice) and
+  `get`/`update`/`delete` on that name; it holds no `list`/`watch` on Secrets. It
+  does not read Dolt, git or provider Secrets (§12). Before stage 4 it creates no
+  Secret.
+- **Pods.** `get`/`list`/`watch`/`delete` on agent Pods (§8.5), also `get` on
+  Nodes for node-loss handling (§8.4).
+- **Scope.** A ClusterRole bound by a ClusterRoleBinding applies to **every
+  namespace**; RBAC cannot say "namespaces that hold a `City`". Choose per
+  deployment: (i) cluster-wide (default, simplest, widest blast radius), or
+  (ii) `--watch-namespace` with a namespaced RoleBinding per watched namespace,
+  created by the cluster admin (narrow, one chart value per tenant). Multi-tenant
+  clusters should use (ii) (§11).
 
 ### 7.5 Seeding the city directory
 
@@ -480,10 +512,38 @@ note need *mutations*. There are two ways:
    "remote city not supported yet" dead end for the *operator's* needs (P6) since
    it speaks HTTP, not the CLI.
 
-The plan: option 2 is the target (stage 4); until then, stage 3 uses option 1
-in the smallest possible form (one sidecar, no retry loop on `submit`).
-Whether in-Pod CLI commands keep working when the API is bound non-loopback and
-mutations are signed **(unverified, Q4)** decides how much option 2 costs.
+**What write-auth does to in-Pod clients (established).** With a verify key
+configured, *every* mutation under `/v0/city/{cityName}` needs a signed grant,
+and "the in-city gc client and the dashboard SPA send only the CSRF header and
+mint no grant, so enabling the gate turns their direct city mutations away with
+a clear 401"; only a remote `gc` context with a `grant_command` mints grants
+(`internal/api/writeauth.go:16-27`; `docs/reference/config.md:74`;
+`cmd/gc/remote_client.go:103-108`; the minting helper is `cmd/gc-write-mint/main.go`).
+So the plan "non-loopback bind + write-auth + a `Local` mayor driving the city
+from the CLI in the Pod" **does not work as is**: the mayor's and every in-Pod
+`gc` client's mutations would get 401. Two ways out, neither free:
+
+- **(a) A second grant authority for the Pod.** `write_auth_verify_key` takes
+  several `kid:pubkey` entries (`config.md:74`). The operator's key signs the
+  operator's grants; a second keypair (private half in a Secret mounted into the
+  supervisor Pod, public half in the verify list) backs a `grant_command`
+  context for in-Pod clients. Costs: the Pod can then sign anything the gate
+  checks, so the gate no longer separates "operator" from "workload" — it only
+  shuts out other Pods, which the `NetworkPolicy` already does; and many
+  commands refuse a remote context ("does not support a remote city yet",
+  P6/G11), so which in-Pod mayor commands still work **is not established**
+  (U3).
+- **(b) A loopback exemption in `gc`** (new ask **G17**): when the request
+  arrives on the loopback listener, treat it as the in-city client and skip the
+  grant. This would need a second listener or a trusted-peer rule that does not
+  exist today.
+
+The plan: option 2 is the target for stage 4 **only for the operator's own
+calls and for the `AgentPod` mayor**; in the `Local` model, stage 3's in-Pod wake
+(option 1, the smallest form: one sidecar, no retry loop on `submit`) stays
+until (a) is proven on kind or G17 lands. Stage 4 therefore *enables write-auth
+last*, after the Pod-side grant path works, and its kind test includes "the
+mayor's CLI mutations still succeed".
 
 ---
 
@@ -628,8 +688,8 @@ local tmux — `providers.go:1406-1425`). Two models:
 | Memory | mayor + supervisor share one limit; P5 was an OOM of this combined container | separate limits: a mayor OOM no longer kills the supervisor and vice versa |
 | Restart coupling | supervisor Pod restart = mayor restart (conversation resumes from `home/`) | with `PRESERVE_SESSIONS_ON_SIGNAL` the mayor survives supervisor restarts |
 | Wake after restart | needed (P4) | needed only if the mayor Pod itself dies |
-| Remote control | in-Pod CLI works against loopback | all control goes through the API; P6 constraints apply less (the mayor is just another remote session) |
-| Cost | none | a PVC for the mayor, a provider change to mount it (G13), and a behaviour we have not tested |
+| Remote control | in-Pod CLI works against loopback **only while write-auth is off**; once stage 4 enables it, every in-Pod mutation is refused with 401 unless a Pod-side `grant_command` context (§7.6 a) or G17 exists, and that context is itself limited by "remote city" gaps | all control goes through the API with signed grants; the mayor is just another remote session, but P6 gaps apply to it too |
+| Cost | none today; **stage 4 then costs a Pod-side grant authority (§7.6 a) or G17**, or stage 4 stays operator-only and the in-Pod wake stays | a PVC for the mayor, a provider change to mount it (G13), and a behaviour we have not tested |
 
 **Recommendation:** ship `Local` first (it is what runs today, and the
 operator's value does not depend on the mayor model); keep the API shaped so
@@ -674,14 +734,21 @@ every shared fixed-name object. Until then the operator **rejects** a second
 before that).
 
 **Different owners.** Operator deployed once, cluster-scoped, watching all
-namespaces — or one instance per tenant with `--watch-namespace`. Isolation
+namespaces (its ClusterRole then applies to every namespace, §7.4) — or one
+instance per tenant with `--watch-namespace`, which is the right choice when
+owners do not trust each other. Isolation
 between owners is Kubernetes' usual set, which the operator helps with and does
 not replace: per-namespace ServiceAccounts and Roles (§7.4); a default-deny
-`NetworkPolicy` the operator creates per city (egress to Dolt, DNS, the cluster
-API and what `spec` lists; ingress only from the operator's namespace on the API
-port once it exists); `Secret` references resolve **only within the City's own
+`NetworkPolicy` the operator creates per city (egress of the city's Pods to
+Dolt, DNS, the cluster API and what `spec` lists; ingress only from the
+operator's namespace on the API port once it exists). The operator's **own**
+egress to a Dolt in `External` mode (the TCP check, §7.3) is not governed by a
+policy in the city's namespace: it is allowed by the operator namespace's
+policy, and the Dolt side must admit the operator's namespace for the
+`StoreReachable` check to pass (a `Managed` Dolt gets an ingress rule for it); `Secret` references resolve **only within the City's own
 namespace**; the operator mounts them into Pods and does not read their values
-(the only Secret it reads is the signing key it generated itself, §7.6); and an
+(the only Secret whose value it reads is the signing key it generated itself,
+§7.6); and an
 operator-level allow-list rejects `spec.source.git` URLs and images a tenant is
 not permitted to use.
 
@@ -689,8 +756,27 @@ not permitted to use.
 
 ## 12. Security
 
-- **Operator privileges.** §7.4. No cluster-admin, no `secrets` read on arbitrary
-  namespaces, no `pods/exec`.
+- **Operator privileges.** §7.4. No cluster-admin, no `pods/exec` (it receives
+  `bind` on two shipped ClusterRoles instead of the rules themselves), no `list`
+  or `watch` on Secrets. Its `secrets` rights are `create` plus `get`/`update`/`delete`
+  by name on the one Secret it makes per city — RBAC cannot narrow `create` by
+  label.
+- **Dolt credentials and agent Pods (checked, one link unverified).** The provider
+  copies the controller's environment into the agent container: "Auth creds
+  (GC_DOLT_USER, GC_DOLT_PASSWORD, BEADS_DOLT_*_USER/PASSWORD) intentionally pass
+  through" (`internal/runtime/k8s/pod.go:796`), and `GC_DOLT_USER`/`GC_DOLT_PASSWORD`
+  are among the projected keys (`cmd/gc/bd_env.go:1229-1239`). If the
+  supervisor's variables come from `secretKeyRef`, `gc` still sees the *value*
+  and would write it as a **literal env value of the agent Pod object**, readable
+  by anyone with `pods get` in the namespace. We did not trace `cfgEnv` end to
+  end to the Pod, so this is **(unverified)** — but the safe design does not
+  depend on it: the operator projects the Dolt credentials into agent Pods with
+  **`agents.secretEnv`** (`secretKeyRef` entries), which the provider already
+  allows for `*DOLT*_USER/_PASSWORD` (`K8sSecretEnvNameReserved`,
+  `internal/config/k8s_secret_projection.go:17-23`), and the operator tells the
+  user to grant `pods get` only to people who may read the Pod spec. The
+  remaining leak, if confirmed, is `gc` itself copying a Secret-sourced variable
+  as a literal (G18).
 - **Secrets by reference only.** `credentialsSecretRef`, `envFrom`, `secretMounts`
   point at Secrets in the City's namespace. The operator mounts or projects them
   into Pods; it never reads their value except the key it generated itself. The
@@ -710,7 +796,11 @@ not permitted to use.
 - **The API plane.** Loopback until stage 4. Then: write-auth required and a
   verify key from a Secret, read-auth optional (`internal/supervisor/config.go:41-70`),
   a `NetworkPolicy` that admits only the operator, and `allowed_hosts` set to the
-  Service name. `write_auth_allow_unverified` is **never** set.
+  Service name. `write_auth_allow_unverified` is **never** set. A non-loopback
+  bind makes the API read-only until `allow_mutations` is set
+  (`cmd_supervisor.go:1667`); write-auth is required after that. Enabling it
+  refuses the in-Pod `gc` client's mutations (§7.6), so it is the last step of
+  stage 4.
 - **Admission.** An `allowedImages`/`allowedGitHosts` operator policy, so a tenant
   cannot point a City at an arbitrary image with the operator's identity.
 
@@ -740,6 +830,8 @@ read; **(unverified)** is what we did not.
 | **G14** | A supported non-interactive way to register a city with a not-yet-running supervisor (or let `supervisor run` take a city path) | `cmd_register.go:22-33` "starts the supervisor if needed"; `cmd_init.go:451` |
 | **G15** | Fix `contrib/k8s/Dockerfile.controller` to run the supported entrypoint | its `CMD` execs `gc start --foreground` (`:67-75`), described as the legacy standalone controller (`cmd_start.go:459,562`) |
 | **G16** | Per-phase timestamps in `/v0/cities` (`phases_completed` is names only) | `supervisor.go:21-29`; lets `startupBudget` be tuned from data |
+| **G17** | Let the in-city client keep working when write-auth is on (loopback/trusted-peer exemption, or an in-Pod grant source) | `internal/api/writeauth.go:16-27`: the in-city client mints no grant and is refused with 401 |
+| **G18** | Do not copy a variable that came from a Secret as a literal into the agent Pod spec; keep `secretKeyRef` end to end | `pod.go:796` lets Dolt credentials pass through as values; `bd_env.go:1229-1239`; the full path to the Pod was not traced (unverified) |
 
 ---
 
@@ -784,7 +876,7 @@ small and uses the stock `gc`.
 | **1 — `City` and a correct supervisor** | CRD, controller skeleton; `City` → StatefulSet (1), PVC, ServiceAccounts/Roles, headless Service; `Managed` and `External` Dolt; seed from `configMap`/`existing`; exec probes (§7.3); `StoreReachable` condition; `City.status` | apply a `City`; Pod becomes Ready only when the city is open (404 → 200 on `/v0/city/<cityName>/health`); block Dolt → `StoreReachable=False`, Pod **not** restarted; kill the Pod → comes back on the same volume; delete → PVC retained |
 | **2 — Sweep, upgrade, admission** | dead-Pod sweep (§8.5); image update with preserved sessions (§8.3); `git` seed; webhook rejecting a second City per namespace; Helm chart | create Failed agent Pods → swept after TTL, Running untouched; update `spec.image` → one supervisor at all times, sessions adopted; confirm the sweep need empirically (no sweeper in provider) |
 | **3 — Mayor recovery (in-Pod)** | wake + note once per Pod instance via the smallest sidecar; `MayorAwake` | restart the Pod: mayor woken once, note delivered once; second restart again once |
-| **4 — API control plane** | non-loopback bind, write-auth key, operator-signed grants, `NetworkPolicy`; wake/note over the API; `startupPhase`, `supervisor.version` and `VersionInSync` in status | same as 3 without the sidecar; wrong key → refused; second City gets its own key |
+| **4 — API control plane** | non-loopback bind, `allow_mutations`, then write-auth key, operator-signed grants, a Pod-side grant path for in-Pod clients (§7.6 a) or G17, `NetworkPolicy`; wake/note over the API; `startupPhase`, `supervisor.version` and `VersionInSync` in status | same as 3 without the sidecar; wrong key → refused; second City gets its own key; **with write-auth on, the mayor's in-Pod CLI mutation still succeeds (or the stage stays operator-only)** |
 | **5 — Backup, restore, `AgentPod` mayor** | snapshot schedule; `CityRestore` if needed; `mayor.mode: AgentPod` behind G13 | snapshot → delete → restore; mayor survives a supervisor restart |
 
 Order with `gc` changes: G1, G2, G3 ideally land before stage 2's webhook is
@@ -831,8 +923,9 @@ report-emitting shape.
 
 - U1. How a seeded directory is registered non-interactively (§7.5, G14).
 - U2. Whether the controller/`GC_HOME` locks hold on NFS/RWX volumes (§7.1).
-- U3. Whether in-Pod CLI mutations still work when the API is non-loopback with
-  write-auth required (§7.6) — decides the cost of stage 4.
+- U3. Which in-Pod `gc` commands still work through a `grant_command` context
+  once write-auth is on (§7.6 a). (That the plain in-city client is refused is
+  *established*: `internal/api/writeauth.go:16-27`.)
 - U4. Whether supervisor RBAC can drop `configmaps`, and whether agent Pods need
   a service-account token at all (§7.4).
 - U5. Whether session adoption after a *hard* kill matches the graceful case (§8.2).
