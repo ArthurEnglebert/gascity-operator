@@ -140,8 +140,10 @@ what "healthy" means.
   city directory at any time, enforced by a lease and not by hope; graceful stop
   with sessions preserved; version changes are explicit.
 - **G-4 Recovery without a human.** After a Pod restart the mayor is awake and
-  told what happened; after a node loss the replica comes back by itself after a
-  delay, on storage that allows it; dead agent Pods are removed.
+  told what happened; after a node loss **the supervisor replica** comes back by itself after a
+  delay, on storage that allows it (**the mayor's Pod and the agent Pods on the
+  lost node do not**: they need the `out-of-service` taint or the deletion of the
+  `Node`, [§12.4](#124-node-loss-and-the-lease), point 6); dead agent Pods are removed.
 - **G-5 Scale by replicas.** More cities on more supervisor replicas, one or `n`
   replicas per owner, placement decided by the operator and visible in `status`.
 - **G-6 Keep state on volumes and in Dolt.** City directories and the mayor's home
@@ -372,7 +374,7 @@ of a Dolt, with its directory seeded once and its mayor in a Pod of its own.
 | `agents` | `{secretEnv[], secretMounts[]}` | Secret references projected into the city's agent Pods and mayor Pod by the provider. They are **written into the seeded `city.toml` `[session.k8s]` at seed time** (these two keys are the ones read from TOML, `cmd/gc/providers.go:1426-1428`; there is no environment form we found), so later changes are made in the city, not by the operator. |
 | `mayor` | `{session, wake, resumeNote, storage{size, storageClassName}}` | `session` default `mayor`. `wake` default `true`. `resumeNote`: `{text}` or `{configMapKeyRef}`, delivered once per supervisor Pod instance after the city opens. `storage`: the mayor's home volume, default 5 Gi, **one claim per city named `<city>-mayor-home`** ([§11.1](#111-the-model)). |
 | `deletionPolicy` | `Retain` (default) \| `Delete` | What happens to the city's directory, its mayor volume and its database when the `City` is deleted ([§12.6](#126-deletion)). The account is always dropped. |
-| `suspend` | bool | Stop the city (unregister, sessions preserved when possible, [§8.1](#81-what-gc-does-today-for-several-cities)); keep everything. |
+| `suspend` | bool | Stop the city: the pool agent unregisters it. **Today that stops the city's sessions, without exception** — an unregister in `gc` is always destructive ([§8.1](#81-what-gc-does-today-for-several-cities); `cmd/gc/cmd_supervisor.go:1385-1457,2047-2072`) — and the mayor Pod goes with them; its volume, the directory, the database and the account stay. G22 (an unregister that keeps sessions) would change that. (`SupervisorPool.spec.suspend` is different: it stops the *process* with SIGTERM in preserve mode, so every city on the replica keeps its sessions.) |
 
 ```yaml
 status:
@@ -387,8 +389,8 @@ status:
   dolt:
     cluster: default
     server: 0
-    database: city_example     # name only
-    account: city_example      # name only; the password is in a Secret the operator never reads
+    database: example_city     # name only (`-` becomes `_`, §7.2)
+    account: u_3f9a1c7e        # name only (`u_` + 8 hex); the password is in a Secret the operator never reads
     credentialsGeneration: 2   # bumped by a rotation (§7.2)
   supervisor:
     podUID: 6d3c…              # the Pod instance the mayor was already woken for
@@ -426,7 +428,7 @@ spec:
   source: {git: {url: https://git.example/team/example-city.git, ref: main}}
 ```
 
-That is the whole manifest. It gets: a database `city_example` and an account on
+That is the whole manifest. It gets: a database `example_city` and an account `u_<8 hex>` on
 the `default` Dolt; a place on a `default` replica (the first one with room,
 [§9](#91-the-default-rule)); `/cities/example-city` seeded from `git`; a 5 Gi
 mayor volume; the mayor woken after every start with the default note.
@@ -469,8 +471,8 @@ metadata: {name: default, namespace: example}
 spec:
   image: registry.example/gascity/gc:1.6.0
   versions: {gc: "1.6.0"}
-  replicas: 2
-  autoscale: {enabled: true, maxReplicas: 4}
+  replicas: 2                  # from stage 3: the schema allows 1 until G3 (§8.1)
+  autoscale: {enabled: true, maxReplicas: 4}   # from stage 3, same reason
   capacity: {maxCitiesPerReplica: 1, maxSessionsPerReplica: 40}   # 1 until G3
   storage: {size: 20Gi, storageClassName: fast-network, accessMode: ReadWriteOnce}
   supervisor:
@@ -1531,6 +1533,27 @@ which are single-writer files. **What it does not**, said plainly:
    the dead Pod as alive — **is not established (U10)** and is a stage-2 kind test.
    `Terminating` Pods on a gone node are removed by deleting the `Node` object
    or by the `out-of-service` taint; the operator does neither.
+6. **The mayor's Pod is not recovered by `ForceDeleteAfter`, although it now
+   has a volume.** It is one of those bare Pods, and its home is a
+   `ReadWriteOnce` claim (§11.1). If its node is lost, the Pod stays `Running`
+   and then `Terminating` in the API, so the provider does not see it as gone
+   (point 5) and **does not start another mayor**; and a new Pod could not attach
+   `<city>-mayor-home` while the old Pod object exists anyway (on a block volume;
+   on an NFS-like volume nothing would stop two Pods writing one conversation,
+   which is a reason not to force it). The operator's sweep never deletes a
+   `Running` or `Terminating` Pod, and `ForceDeleteAfter` applies to the
+   **supervisor** Pod only. So after a node loss **the supervisor replica comes
+   back by itself; the mayor does not, until an administrator adds the
+   `out-of-service` taint (or deletes the `Node`, or the Pod)**, which makes the
+   control plane delete the Pods and detach the volume at once. What it would take
+   to cover it: (a) an operator that also force-deletes the mayor's Pod under the
+   same three conditions — but nothing then fences a *partitioned, alive* mayor
+   writing to its home, since the lease protects the replica's directories, not
+   this volume; (b) a lease kept by a wrapper in the mayor's Pod, which belongs in
+   the provider (an extension of G13), not in the operator; (c) a request to `gc`
+   to treat a Pod on an unreachable node as gone after a delay (U10). None is in
+   v1alpha1; the condition `MayorAwake=False` reason `NodeUnreachable` and its
+   message name the taint.
 
 ### 12.5 Cleaning up terminated agent Pods
 
