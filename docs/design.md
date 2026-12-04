@@ -1112,9 +1112,11 @@ parts marked ◆; the rest is read only.
   Neither has to do with `sleep_after_idle`, a *different* knob (the one the awake engine's default of
   5 minutes hangs on), which the trial did not set and which is off by default.
 - *For a mayor **in a Pod** the picture is worse, from the code alone:* `sleep_after_idle` is **forced
-  off** for an interactive agent on a `timed_only` runtime (`session_sleep.go:76-87`), and the k8s provider
-  has neither `SnapshotIdle` nor a last-activity clock that a repainting TUI leaves quiet (inferred). **Nothing
-  here has been run on a Pod.**
+  off** for an interactive agent on a `timed_only` runtime (`cmd/gc/session_sleep.go:76-87`), and the k8s provider
+  has neither `SnapshotIdle` nor a last-activity clock that a repainting TUI leaves quiet (inferred). The one
+  class the capability rule lets sleep on a `timed_only` runtime is a non-interactive one, `attach = false`
+  (`internal/config/session_sleep.go:163-171`), which means a lighter runtime without an attachable pane
+  (`internal/config/config.go:4102-4105`): not a mayor a person talks to. **Nothing here has been run on a Pod.**
 
 > **"Sleeps by itself, wakes when needed": not available today for a mayor in a Pod.** What exists is half
 > of it: waking *for work* (`mode = "on_demand"` and a bead assigned or routed to it) and, for a session that
@@ -1956,7 +1958,7 @@ at the same time. G1–G24 keep their numbers from revisions 1 and 2; G25–G28 
 | **G24** | A way for an in-cluster client to reach the supervisor without a TLS front end: documented trust option, or a TLS listener | the client refuses `http` off loopback with no override (`clientcontext.go:227-230`); the supervisor serves plain HTTP only (`cmd_supervisor.go:1751`) | Only for Path B. A security decision for the maintainers |
 | **G25** *(new)* | A per-agent CPU and memory for the Pods the provider creates (a mayor of 300 MB beside a coder of 2 GiB) | one value for every Pod (`provider.go:156-159`, `pod.go:959-996`); the TOML keys are read by nothing (`config.go:2050-2057`) | **New**, optional: the owner sizes for the largest until then |
 | **G26** *(new)* | `named_session_details` with `template`, `scope`/`dir` and the rig, so a reader can tell a city mayor from a mayor by subject or by rig | `{identity, status, mode}` only (`huma_types_patches.go:248-253`) | **New**, optional: the kind is derived from the identity in stage 1 |
-| **G27** *(new)* | **An idle signal for a session in a Pod**: `SnapshotIdle` on the k8s provider (a pane scan by `exec`, as tmux's), and `sleep_after_idle` honoured for an interactive session on a `timed_only` runtime when the owner sets it | `interactive_capability_insufficient` forces it off (`session_sleep.go:76-87`); k8s is `timed_only` (`provider.go:1048-1051`); `SnapshotIdle` exists for tmux, ACP, `auto`, `hybrid` only | **New. Prerequisite of the on-demand mayors (stage 4)**; also to understand why `idle_timeout` did not fire in the local trial (U19) |
+| **G27** *(new)* | **An idle signal for a session in a Pod**: `SnapshotIdle` on the k8s provider (a pane scan by `exec`, as tmux's), and `sleep_after_idle` honoured for an interactive session on a `timed_only` runtime when the owner sets it | `interactive_capability_insufficient` forces it off (`cmd/gc/session_sleep.go:76-87`); k8s is `timed_only` (`provider.go:1048-1051`); `SnapshotIdle` exists for tmux, ACP, `auto`, `hybrid` only | **New. Prerequisite of the on-demand mayors (stage 4)**; also to understand why `idle_timeout` did not fire in the local trial (U19) |
 | **G28** *(new)* | **Wake a recipient by mail without a flag**, or a documented rule that a coordinator always sends with `--notify`; and the same from a Pod (G11) | unread mail alone requests no wake (`cmd_mail.go:1878-1885`); a suspended recipient is held (`resume.go:86-104`) | **New. Prerequisite of the on-demand mayors (stage 4)** |
 
 Constraints on a pack that are not changes to `gc`: `mode = "always"` named sessions of one template
