@@ -269,10 +269,11 @@ price: **one city per supervisor**, so none of those limits is crossed by the op
  │                     discover mayors · switch · wake + note · /state            │
  │                                                                                │
  │  mayors, one Pod each (created by gc's provider, not by the operator):          │
- │     Pod mayor            ── PVC gc-home-mayor-…            (city mayor)         │
- │     Pod maire-recherche  ── PVC gc-home-maire-recherche-…  (mayor by subject)   │
- │     Pod alpha--maire-rig ── PVC gc-home-alpha-maire-rig-…  (mayor by rig)       │
- │       the operator prepares the PVCs from what the city agent discovers         │
+ │     Pod example-city-mayor              ── PVC gc-home-mayor-…            (city)│
+ │     Pod example-city-mayor-research     ── PVC gc-home-mayor-research-…   (subj.)│
+ │     Pod example-city-alpha--rig-mayor   ── PVC gc-home-alpha-rig-mayor-…  (rig) │
+ │       Pod names come from gc's session_template, claim names from the identity; │
+ │       the operator prepares the PVCs from what the city agent discovers (§9.3)  │
  │                                                                                │
  │  agent Pods  app=gc-agent …  ◄── created by gc's provider; the operator only    │
  │     sweeps dead ones                                                           │
@@ -401,12 +402,12 @@ status:
       state: active            # gc's state: active | asleep | suspended | creating | reserved-unmaterialized | …
       desired: Auto            # what spec.mayors.sessions asks (Auto if not listed)
       volume: {name: gc-home-mayor-a1b2c3, phase: Bound}
-    - identity: alpha/maire-rig
+    - identity: alpha/rig-mayor
       kind: Rig
       mode: always
       state: asleep
       desired: Off
-      volume: {name: gc-home-alpha-maire-rig-9f8e7d, phase: Bound}
+      volume: {name: gc-home-alpha-rig-mayor-9f8e7d, phase: Bound}
   agents:
     running: 3
     sweptTotal: 2              # dead Pods removed by the operator
@@ -502,8 +503,8 @@ spec:
     orphanPolicy: Retain
     orphanGrace: 24h
     sessions:
-      - {name: maire-infra, state: Off}        # asleep until the owner says On
-      - {name: alpha/maire-rig, state: Auto}   # gc decides
+      - {name: mayor-infra, state: Off}        # asleep until the owner says On
+      - {name: alpha/rig-mayor, state: Auto}   # gc decides
     resumeNote:
       text: >-
         The supervisor restarted and your session was woken. Check city status,
@@ -924,7 +925,7 @@ Three kinds appear in the trial (P14), and the operator treats them alike:
 | Kind | Declared as | Identity | Born |
 |---|---|---|---|
 | **City mayor** | a named session of city scope, the default `mayor` | `mayor` | with the city |
-| **Mayors by subject** | several named sessions of one template, each with its own `name` (`maire-recherche`, `maire-infra`) | the `name` | when the entry is added to the pack; 17 s in the trial, no restart |
+| **Mayors by subject** | several named sessions of one template, each with its own `name` (`mayor-research`, `mayor-infra`) | the `name` | when the entry is added to the pack; 17 s in the trial, no restart |
 | **Mayor by rig** | one entry with `scope = "rig"`, expanded once per rig (`ExpandGenericRigNamedSessions`, `config.go:546-563`; `Dir = rig.Name`) | `<rig>/<name>` (`QualifiedName`, `config.go:495-504`) | when `gc rig add` runs; 20–40 s after it in the trial |
 
 Each runs in **a Pod of its own**, created by `gc`'s session provider, never by the
@@ -1005,11 +1006,11 @@ home per named session** (G13, below).
 
 | Item | Value |
 |---|---|
-| Claim name | `gc-home-<s>-<h>`: `<s>` = the session's Pod-name form (`SanitizeName`, `internal/runtime/k8s/name.go:29-57`) cut to 40 characters, `<h>` = the first 6 hex digits of the SHA-256 of the **raw** session name. The hash is what keeps `a/b` and `a-b` apart: both give the Pod name `a-b` (and the same label for long names, `name.go:63-93`; `provider.go:288`) |
+| Claim name | `gc-home-<s>-<h>`, computed from **one input only: the session's qualified identity**, exactly as `named_session_details` reports it (`mayor`, `mayor-research`, `alpha/rig-mayor`): `<s>` = `SanitizeName(identity)` (`internal/runtime/k8s/name.go:28-56`) cut to 40 characters, `<h>` = the first 6 hex digits of the SHA-256 of the identity string. The **runtime session name** the provider otherwise sees is *not* an input: it is `SessionNameFor(city, identity, session_template)` (`internal/config/named_sessions.go:183-185`, `internal/agent/session_name.go:16-19,58-94`), which encodes `/` as `--` and `.` as `__` and then applies the template, and the operator's own seed overlay sets `session_template = "{{.City}}-{{.Agent}}"` ([§10.4](#104-the-city-agent)) — so the Pod of `alpha/rig-mayor` in city `example-city` is `example-city-alpha--rig-mayor`, and the operator never has to compute that. The hash keeps identities that sanitize alike apart (`a_b` and `a-b` both give `a-b`). **G13 must hand the provider the identity** (below), not ask it to recover it from the Pod name |
 | Size, class | `mayors.storage` (default `2Gi`, the cluster's default class): the home holds the Claude configuration directory, not a working copy — the working directory stays an `emptyDir` (a claim on `/workspace` would keep its ready marker across starts, `provider.go:415-416`, `pod.go:513`) |
-| Access | `ReadWriteOnce`; one Pod at a time. A mayor Pod that starts while the previous one is still being deleted waits for the volume |
+| Access | `ReadWriteOnce`; one Pod at a time. A mayor Pod that starts while the previous one is still being deleted waits for the volume, and fails its start if it waits too long (see G13 below) |
 | Created by | the operator, from the discovered list, **before or just after** the session starts (below) |
-| Labels | `gascity.com/city=<city>`, and the raw session name as an annotation (a label cannot hold a `/`) |
+| Labels | `gascity.com/city=<city>`, and the identity as an annotation (a label cannot hold a `/`) |
 | Deleted by | the operator, **never by default** ([§12.6](#126-deletion)) |
 
 **Born after the fact.** The list changes while the city runs: a rig added at 10:00 creates a
@@ -1050,10 +1051,19 @@ A claim is never deleted because a poll came back short: the agent reports a lis
 - **G13** (a persistent home): the provider mounts, for **every named session** (they are the canonical
   persistent sessions, `config.go:456-458`; pooled (unnamed) sessions stay on an `emptyDir`), the claim whose name is
   the rule above, at the Claude configuration directory, with `fs_group` set (`config.go:2047-2049`);
-  RBAC is unchanged because the operator, not `gc`, creates the claim. The provider copies the credential
+  RBAC is unchanged because the operator, not `gc`, creates the claim. **The provider must be given the
+  qualified identity**, the rule's only input: `Start` receives the runtime session name, not the identity
+  (`provider.go:284`), and the Pod environment carries `GC_ALIAS`/`GC_AGENT` (`pod.go:440-448`), but **whether
+  `GC_ALIAS` is the identity of a named session is not established (U25)**; if it is not, G13 adds an explicit
+  value to the session's environment. The alternative, the runtime name, would make the operator apply
+  `SessionNameFor` with the city's name and the city's *current* `session_template` (which the owner may
+  change in the pack after the seed) — a coupling to an internal rule of `gc` that we do not take. The provider copies the credential
   Secret into that directory at every start (`pod.go:255-262`); that overwrites the credentials and leaves
   the conversation files alone (to be confirmed in the stage-1 test). It also tolerates the missing claim.
-  Nothing in it is specific to one session: the rule is a function of the session name.
+  Nothing in it is specific to one session: the rule is a function of the identity.
+  **It also covers a start that begins while the previous Pod of the session is still being deleted:** the
+  claim is still attached, the new Pod waits up to the 60 s and 120 s of `Start`, is then deleted and the
+  start fails (`provider.go:353-363`) — the same noisy failure as a late claim, retried by the reconciler.
 - **G21** (resume probe): before each start the supervisor looks for the transcript **on its own disk**
   for the session's key and work directory; for a Pod it reads "absent", clears the key and starts a new
   conversation (`cmd/gc/session_lifecycle_parallel.go:1496-1531`). The probe is per session (its key, its
@@ -1154,7 +1164,7 @@ city mayor that wants a rig mayor off writes a bead or a mail for the owner.
 ### 9.5 What a mayor's Pod sees
 
 **Talking to each other.** There is nothing to build: it is `gc mail`, and mail is beads in the
-city's store. The trial had the city mayor write to `alpha/maire-rig`, which was awake and idle, be
+city's store. The trial had the city mayor write to `alpha/rig-mayor`, which was awake and idle, be
 nudged, work 20 s and answer, in 2 min 20 s (sessions local). Separating the mayors into Pods changes
 what the *transport* needs, and the answers are in the code:
 
@@ -1417,9 +1427,9 @@ city's `NetworkPolicy` from the operator's namespace only):
            "noteDeliveredAt": "…"},
   "mayors": {"listedAt": "…", "ok": true,
              "sessions": [ {"identity": "mayor", "mode": "always", "state": "active"},
-                           {"identity": "alpha/maire-rig", "mode": "always", "state": "asleep"} ],
+                           {"identity": "alpha/rig-mayor", "mode": "always", "state": "asleep"} ],
              "rigs": ["alpha", "beta"],
-             "switches": [ {"identity": "alpha/maire-rig", "wanted": "Off", "applied": true} ] } }
+             "switches": [ {"identity": "alpha/rig-mayor", "wanted": "Off", "applied": true} ] } }
 ```
 
 It carries names, counts, timestamps and booleans — **no secret, no response
@@ -1451,7 +1461,7 @@ Read from `internal/runtime/k8s` at `a34ec5761`; nothing was run.
 | Pod restart | `Start` on an existing session deletes and recreates a Pod that is not alive (`provider.go:288-334`): **always a new Pod**; `/home/gcagent/.claude`, `/workspace` and tmux scrollback are lost. `Stop` deletes every Pod whose `gc-session` label matches (`provider.go:628-648`) and `gc session suspend` ends there: **a suspended mayor has no Pod** |
 | Resume | The key is `session_key` on the session bead (in Dolt); Claude runs with `--session-id`, then `--resume <key>` (`internal/worker/builtin/profiles.go:268-276`). **Before each start the supervisor looks for the transcript on its own disk**, using its own work dir; for a Pod session it reads "absent", **clears `session_key`** and starts a fresh conversation (`cmd/gc/session_lifecycle_parallel.go:1499-1527`, `reconcile_effect_launch.go:157-159`). A persistent home in the Pod would not fix this (G21) |
 | Routing | `provider = "k8s"` for the whole city, or `"hybrid"` with a single substring `remote_match` (`providers.go:1409-1424`) |
-| Several sessions | Pod name `SanitizeName(session)` (lower case, `[a-z0-9-]`, 63 characters), label `SanitizeLabel`; **`a/b`, `a.b`, `a_b` and `a-b` give one Pod name**, and a session whose name differs from another's only by case or by a character the sanitizer maps shares its Pod name, hence `ErrSessionExists` or a second `createPod` that fails (`internal/runtime/k8s/name.go:29-93`, `provider.go:284-296,335-338`). Nothing is keyed on the *template*: N sessions of one template do not clash in the provider (`pod.go:445-452`). The operator reports a collision among the discovered names as a condition |
+| Several sessions | The provider is handed the **runtime session name**, not the identity: `SessionNameFor` encodes `/` as `--` and `.` as `__`, then applies `session_template` (`internal/config/named_sessions.go:183-185`, `internal/agent/session_name.go:16-19,58-94`). The Pod name is `SanitizeName` of it (lower case, `[a-z0-9-]`, which **keeps the dashes**, 63 characters) and the label `SanitizeLabel` (`internal/runtime/k8s/name.go:28-93`, `provider.go:284`). So `a/b` is `a--b` and `a-b` is `a-b`: **distinct**. The real collisions are `a/b`, `a.b` and `a--b` (all `a--b`), and `a_b` with `a-b`; two long names that share their first 63 characters share a label too, and stopping one deletes both (`provider.go:288,640-644`). A collision gives `ErrSessionExists` or a second `createPod` that fails (`provider.go:284-296,335-338`). Nothing is keyed on the *template*: N sessions of one template do not clash in the provider (`pod.go:445-452`). The operator raises `MayorNameCollision` when two sessions that `gc` reports in `GET /v0/city/<name>/sessions` (the field `session_name`, `internal/api/handler_sessions.go`) sanitize to one Pod name — for the materialized ones only, until G26 adds `session_name` to `named_session_details`; it applies the provider's sanitizer, a published rule, and nothing else of `gc`'s naming |
 | Resources | One request and limit for every Pod (`GC_K8S_{CPU,MEM}_{REQUEST,LIMIT}`, `provider.go:156-159`, `pod.go:959-996`); no per-agent override: the TOML keys are read by nothing (`config.go:2050-2057`) |
 | Adoption | After a supervisor restart: list running Pods, make sure each has a session bead, stamp identity values into the Pod's tmux environment (`adoption_barrier.go:42-120,330-350`) |
 
@@ -1583,11 +1593,11 @@ from) and proposed upstream **at the same time** as its own issue.
 | Item | Needed by | Carry first? |
 |---|---|---|
 | **G9** per-scope Dolt user and password in the direct-SQL helpers | stage 1 (per-city account) | Yes: no operator without it |
-| **G13** a persistent home for **every named session** (the claim named by a function of the session name, mounted at the Claude configuration directory, `Start` tolerant of a claim that is late) | stage 1 (the mayors' conversations) | Yes |
+| **G13** a persistent home for **every named session** (the claim named by a function of the qualified identity, which the provider is handed; mounted at the Claude configuration directory; `Start` tolerant of a claim that is late or still attached to the previous Pod) | stage 1 (the mayors' conversations) | Yes |
 | **G21** resume probe aware of remote runtimes | stage 1 (the mayors' conversations) | Yes |
 | **G11** remote commands for the mayors, now including `session wake/suspend` and `mail send --notify` | stage 1 **if** the mayor smoke fails on Path A; Path B (stage 4) | Yes, minimal set from the smoke's failures |
 | **G14** non-interactive seeding/registration sequence | stage 1 if the stock sequence of U1 fails | Yes if needed |
-| **G26** `named_session_details` with template, scope and rig | not a prerequisite; makes the kind of a mayor exact (stage 1 derives it from the identity) | Optional |
+| **G26** `named_session_details` with template, scope, rig and the runtime `session_name` | not a prerequisite; makes the kind of a mayor exact (stage 1 derives it from the identity) | Optional |
 | **G25** a per-agent CPU and memory for the Pods the provider creates | not a prerequisite; sizes a 300 MB mayor apart from a 2 GiB coder | Optional |
 | **G27**, **G28** sleep by itself on a Pod; wake by mail without a flag | stage 4 (a mayor that sleeps by itself and wakes when needed) | Yes, when that stage is taken |
 | **G3** city label and scoped list/stop/adopt | stage 3 (a second `City` in one namespace, hence a second city on the managed Dolt) — **no longer a prerequisite of any city or any number of mayors** | Yes, when that stage is taken |
@@ -1944,7 +1954,7 @@ at the same time. G1–G24 keep their numbers from revisions 1 and 2; G25–G28 
 | ~~G10~~ | Credential matching on `host:port/path` | our reading found the port ignored on both sides, by design | **Falls**: no operator need |
 | **G11** | Remote support in the CLI for what the mayors use: `gc bd`, `gc status`, `gc mail` (all, **including `send --notify`**), `gc handoff`, `gc agent add`, `gc session wake/suspend/submit/nudge`, `gc prime`, `gc hook` | table in §11.2 (`remote_target.go:135-137`; the routes exist, `supervisor_city_routes.go:223-266,364,408-471`); `--notify` from an ordinary staged Pod finds no controller and **starts a never-started recipient in the sender's Pod** (`cmd_nudge.go:1902-1903`, `session_template_start.go:224-238`), unless the Pod is a worker site (`control_plane.go:27-35`; CN-2, whose sidecar is not written, `internal/worker/AGENTS.md:389`) | **Prerequisite of stage 1 only if the mayor smoke fails on Path A**, and of Path B (stage 4); now also what lets one mayor switch another. Minimal set from the failures. Carry first |
 | **G12** | Document, or expose a metric for, supervisor memory as a function of sessions; and a per-city session count | P5 anecdotal | Useful for sizing `supervisor.resources`; no placement now |
-| ▲ **G13** | **A persistent home for every named session**: the provider mounts, at the Claude configuration directory, the claim whose name is a function of the session name (§9.3); `Start` tolerates a claim that is late for a bounded time instead of failing; the operator, not `gc`, creates the claim | agent Pods have no PVC knob (§11.1: `pod.go:579-620`, `provider.go:47-72,88-161`); a Pod that cannot start is deleted and `Start` errs (`provider.go:340-372`, `staging.go:29-31`) | **Prerequisite of stage 1**, **for N sessions, not one** (revision 2: the mayor). Carry first. Alternative if the tolerance fails: the provider creates the claim (§16) |
+| ▲ **G13** | **A persistent home for every named session**: the provider mounts, at the Claude configuration directory, the claim whose name is a function of the **qualified identity**, which the provider is handed (§9.3: `Start` receives the runtime name, not the identity); `Start` tolerates a claim that is late, or still attached to the previous Pod, for a bounded time instead of failing; the operator, not `gc`, creates the claim | agent Pods have no PVC knob (§11.1: `pod.go:579-620`, `provider.go:47-72,88-161`); a Pod that cannot start is deleted and `Start` errs (`provider.go:340-372`, `staging.go:29-31`) | **Prerequisite of stage 1**, **for N sessions, not one** (revision 2: the mayor). Carry first. Alternative if the tolerance fails: the provider creates the claim (§16) |
 | **G14** | A supported non-interactive way to register a city and seed `.beads` on a seeded directory | `cmd_register.go:22-33` "starts the supervisor if needed"; `POST /v0/city` scaffolds a *new* city (`cmd/gc/cmd_supervisor_city.go:537-571`) | **Hot registration works today** (`cmd_supervisor_city.go:465-508`); what is left is the sequence that makes a *seeded* directory point at a given Dolt user and database (U1), proven by the stage-1 kind test; carry if the stock sequence fails |
 | **G15** | `contrib/k8s/Dockerfile.controller` runs the supported entrypoint | `CMD` is `gc start --foreground` (`:67-75`); the trial confirmed it serves no API | **Informational**: the operator ships its own image and city agent |
 | **G16** | Per-phase timestamps in `/v0/cities` | `supervisor.go:21-29`, `city_registry.go:472-479` | Unchanged (tunes `startupBudget`) |
@@ -1957,7 +1967,7 @@ at the same time. G1–G24 keep their numbers from revisions 1 and 2; G25–G28 
 | **G23** | An opt-out, or a longer threshold, for auto-unregistering a city whose directory is absent | `staleCityDirAbsentThreshold = 3` (`cmd_supervisor.go:1972,2232-2265`) | A nuisance, not a blocker: the city agent re-registers at its next period |
 | **G24** | A way for an in-cluster client to reach the supervisor without a TLS front end: documented trust option, or a TLS listener | the client refuses `http` off loopback with no override (`clientcontext.go:227-230`); the supervisor serves plain HTTP only (`cmd_supervisor.go:1751`) | Only for Path B. A security decision for the maintainers |
 | **G25** *(new)* | A per-agent CPU and memory for the Pods the provider creates (a mayor of 300 MB beside a coder of 2 GiB) | one value for every Pod (`provider.go:156-159`, `pod.go:959-996`); the TOML keys are read by nothing (`config.go:2050-2057`) | **New**, optional: the owner sizes for the largest until then |
-| **G26** *(new)* | `named_session_details` with `template`, `scope`/`dir` and the rig, so a reader can tell a city mayor from a mayor by subject or by rig | `{identity, status, mode}` only (`huma_types_patches.go:248-253`) | **New**, optional: the kind is derived from the identity in stage 1 |
+| **G26** *(new)* | `named_session_details` with `template`, `scope`/`dir`, the rig and the runtime `session_name`, so a reader can tell a city mayor from a mayor by subject or by rig, and detect two sessions that share a Pod name before they start | `{identity, status, mode}` only (`huma_types_patches.go:248-253`) | **New**, optional: the kind is derived from the identity in stage 1 |
 | **G27** *(new)* | **An idle signal for a session in a Pod**: `SnapshotIdle` on the k8s provider (a pane scan by `exec`, as tmux's), and `sleep_after_idle` honoured for an interactive session on a `timed_only` runtime when the owner sets it | `interactive_capability_insufficient` forces it off (`cmd/gc/session_sleep.go:76-87`); k8s is `timed_only` (`provider.go:1048-1051`); `SnapshotIdle` exists for tmux, ACP, `auto`, `hybrid` only | **New. Prerequisite of the on-demand mayors (stage 4)**; also to understand why `idle_timeout` did not fire in the local trial (U19) |
 | **G28** *(new)* | **Wake a recipient by mail without a flag**, or a documented rule that a coordinator always sends with `--notify`; and the same from a Pod (G11) | unread mail alone requests no wake (`cmd_mail.go:1878-1885`); a suspended recipient is held (`resume.go:86-104`) | **New. Prerequisite of the on-demand mayors (stage 4)** |
 
@@ -2181,3 +2191,4 @@ Still open:
   (§9.3, `city_runtime.go:4634-4639`), and what `gc session wake` does with it.
 - U24. The size of a rig's working copy, which `Start` streams into the Pod at every start, and the time
   it takes (§9.5).
+- U25. Whether `GC_ALIAS`, which the provider already reads for the Pod's `gc-agent` label, is the qualified identity of a named session, or whether G13 must add one (§9.3, `pod.go:440-448`).
