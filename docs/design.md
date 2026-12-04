@@ -161,7 +161,7 @@ whether that distinction is enough.
    │    Pod example-city-0                                            │
    │     ├ init: seed        (once: copy city dir onto the volume)    │
    │     └ container gc      tini → gc supervisor run                 │
-   │          GC_HOME=/gc-home  city=/city  mayor home=/home/gc       │
+   │          GC_HOME=/gc-home  city=/cities/<cityName>  mayor=/home/gc│
    │          probes: startup → /health, readiness → city /health,    │
    │                  liveness → /health  (loopback, exec curl)       │
    │  PVC  example-city-data   (city/, gc-home/, home/ as subPaths)   │
@@ -201,9 +201,11 @@ The API group below, `gascity.com`, is a placeholder: **the group name and the
 
 | Field | Type | Meaning |
 |---|---|---|
+| `cityName` | string, default `metadata.name` | The name under which the supervisor knows the city, used in every `/v0/city/<cityName>/…` route (§7.3, §10). In `gc` it is `workspace.name`, else a `gc register --name` alias, else **the base name of the city directory** (`internal/cityinit/config.go:41-49`, `internal/supervisor/registry.go:102-113`; `gc register` help, `cmd_register.go:27-31`), and must match `validCityName`. The operator makes it deterministic: it mounts the city at `/cities/<cityName>` (not `/city`) and checks at seed time that `city.toml` has no conflicting `workspace.name` (§7.5). |
 | `image` | string, required | Image holding `gc`, `bd` and `curl` (the probe). Runs the supervisor. |
 | `imagePullSecrets` | []LocalObjectReference | |
-| `versions.gc`, `versions.bd` | string, optional | If set, the operator compares them with what the running binary reports (`/health` `version`, `huma_handlers_supervisor.go:286`) and raises a condition on drift. Informational: the image decides what runs. |
+| `versions.gc` | string, optional | If set, compared with what the running binary reports (`/health` `version`, `huma_handlers_supervisor.go:286`) and a condition is raised on drift. **Not available before stage 4**: until the API is reachable from the operator (§7.6) the operator cannot read `/health` (no Service, no `pods/exec`, §7.4). Informational: the image decides what runs. |
+| `versions.bd` | — | **Dropped.** `/health` does not report the `bd` version (`huma_handlers_supervisor.go:40-46`), so there is nothing to compare it with. The `bd` version is whatever `image` contains; tag the image accordingly. |
 | `source` | object | Seed for the city directory, applied **once** (§7.5). One of `git{url, ref, path, credentialsSecretRef}`, `configMap{name}`, `existing{}` (adopt a populated volume — the migration path). |
 | `persistence.accessMode` | `ReadWriteOncePod` (default) \| `ReadWriteOnce` \| `ReadWriteMany` | `ReadWriteOncePod` (stable since Kubernetes 1.29, needs a CSI driver) makes the volume itself enforce at-most-one (§8.3, §8.4). |
 | `persistence.size`, `.storageClassName`, `.existingClaim` | | One claim, three `subPath`s (§9). `existingClaim` adopts a claim that already holds a city. |
@@ -214,7 +216,7 @@ The API group below, `gascity.com`, is a placeholder: **the group name and the
 | `agents.cleanup` | `{failedPodTTL: 1h, succeededPodTTL: 10m}` | §8.5. |
 | `supervisor.resources`, `.nodeSelector`, `.tolerations`, `.affinity` | | The supervisor Pod (which also hosts the mayor in `Local` mode, §10). |
 | `supervisor.envFrom` | []SecretRef | Provider credentials (e.g. a long-lived model token) as Secret references. Never copied into `status`. |
-| `supervisor.startupBudget` | duration, default `30m` | Start-up probe budget (§7.3). |
+| `supervisor.startupBudget` | duration, default `30m` | An **operator-side timer**, not a probe setting: how long `Starting` may last before the `City` is marked `Degraded` with reason `StartupTimeout` (§7.3). It never restarts anything. |
 | `supervisor.terminationGracePeriodSeconds` | int, default 60 | Must exceed `daemon.shutdown_timeout` + 15 s (`config.go:2973-2990`). |
 | `mayor.session` | string, default `mayor` | The named session to wake. |
 | `mayor.wake` | bool, default `true` | Wake it after each start (§10). |
@@ -233,7 +235,7 @@ status:
     podUID: 6d3c…         # identity of the Pod instance the mayor was already woken for
     startedAt: "2026-12-04T10:02:11Z"
     startupPhase: running # from the supervisor's own phase list once G2 exists; empty before
-    version: v1.6.0       # as reported by the binary, never assumed
+    version: v1.6.0       # as reported by /health; empty until stage 4 (§6.2 versions.gc)
   store:
     reachable: true       # the operator's own TCP/MySQL connect, not the supervisor's claim
     lastCheckedAt: "…"
@@ -248,7 +250,7 @@ status:
     - {type: SupervisorReady, status: "True"}   # = pod Ready = city open
     - {type: StoreReachable,  status: "True"}   # informational: never restarts anything
     - {type: MayorAwake,      status: "True"}
-    - {type: VersionInSync,   status: "True"}
+    - {type: VersionInSync,   status: "True"}   # from stage 4 only (needs the API); absent before
 ```
 
 `status` carries identities, counts, timestamps and booleans. It never carries a
@@ -265,7 +267,7 @@ metadata:
   namespace: example
 spec:
   image: registry.example/gascity/gc:1.6.0
-  versions: {gc: "1.6.0", bd: "1.3.4"}
+  versions: {gc: "1.6.0"}
   source:
     git:
       url: https://git.example/team/example-city.git
@@ -345,7 +347,9 @@ reparent to `gc`; rationale in `Dockerfile.controller:52-61`) and
 
 ### 7.2 Volumes, memory, Service, scheduling
 
-- **One PVC, three subPaths** — `city/` → `/city`, `gc-home/` → `/gc-home`,
+- **One PVC, three subPaths** — `city/` → `/cities/<cityName>` (the mount
+  path fixes the directory base name, hence the default city name; §6.2
+  `cityName`), `gc-home/` → `/gc-home`,
   `home/` → the mayor's home (§9). One claim is one snapshot.
 - **No Service in stage 1.** The API listens on loopback (default bind
   `127.0.0.1`, port 8372: `internal/supervisor/config.go:147-150`), and nothing
@@ -369,9 +373,19 @@ read-only unless write-auth is configured (`cmd_supervisor.go:1665-1672,1686-169
 
 | Probe | Command (against `127.0.0.1:8372`) | Meaning | Why this signal |
 |---|---|---|---|
-| **startup** | `GET /health` → 2xx | The supervisor's HTTP listener is up | `/health` is registered at supervisor scope (`huma_handlers_supervisor.go:210`) and answers `"ok"` unconditionally (`:285`), including while the city is still starting (its `startup` block says `ready:false`, `:267-282`). Budget `supervisor.startupBudget` (default 30 min; P2 measured 3.5–12 min). Liveness and readiness do not run until it succeeds. |
-| **readiness** | `GET /v0/city/<name>/health` → 2xx | The city is **open** | City-scoped routes answer 404 `city not found or not running` until the city runtime exists (`city_scope.go:47-53,75-78`; `supervisor.go:474-481`); the per-city `/health` (`supervisor_city_routes.go:39`, `handler_status.go:1457`) then returns 200. With `curl -f` a 404 is a failed probe, which is exactly "not ready". |
+| **startup** | `GET /health` → 2xx | The supervisor's HTTP listener is up | `/health` is registered at supervisor scope (`huma_handlers_supervisor.go:210`) and answers `"ok"` unconditionally (`:285`), including while the city is still starting (its `startup` block says `ready:false`, `:267-282`). It passes within seconds, long before the city opens, so it bounds nothing about the city; its job is only to hold liveness back until the process listens (a generous `failureThreshold` suffices). |
+| **readiness** | `GET /v0/city/<cityName>/health` → 2xx | The city is **open** | City-scoped routes answer 404 `city not found or not running` until the city runtime exists (`city_scope.go:47-53,75-78`; `supervisor.go:474-481`); the per-city `/health` (`supervisor_city_routes.go:39`, `handler_status.go:1457`) then returns 200. With `curl -f` a 404 is a failed probe, which is exactly "not ready". |
 | **liveness** | `GET /health` → 2xx, `failureThreshold` × period ≈ 3 min | The supervisor process still answers | Mirrors the "muet" rule of the hand-written guard (silent for 3 min → restart). It is **independent of Dolt and of city state**: a closed city must not restart the supervisor, because a start-up legitimately takes 12 min and because, with Dolt down, the supervisor retries by itself. |
+
+**Start-up budget.** `supervisor.startupBudget` is *not* a probe budget (the
+start-up probe above passes in seconds, and a failed readiness probe triggers
+nothing). It is a timer the operator keeps: from the Pod start, while
+`SupervisorReady` is not true, once `startupBudget` has elapsed (default 30 min;
+P2 measured 3.5–12 min) the `City` gets condition `Degraded` with reason
+`StartupTimeout` and an Event. The Pod is **not** restarted — a city stuck in
+`adopting_sessions` (§8.1) needs a decision, and restarting would only repeat
+the 4–7 min adoption. The condition clears when the city opens. With G2/G16 the
+operator can additionally report *which* phase it is stuck in (stage 4).
 
 **Dolt.** The operator opens its own TCP/MySQL connection to the configured
 Dolt endpoint every 30 s and sets `StoreReachable`. This is the guard the
@@ -421,10 +435,14 @@ and the operator itself never execs into a Pod.
 
 ### 7.5 Seeding the city directory
 
-An init container populates `/city` **once**, when the volume has no
-`city.toml`. Sources: `git` (shallow clone), `configMap` (small cities only —
+An init container populates `/cities/<cityName>` **once**, when the volume has
+no `city.toml`. Sources: `git` (shallow clone), `configMap` (small cities only —
 ConfigMaps cap at 1 MiB), or `existing{}` (adopt; check that `city.toml` is
-there). After that the operator never touches the directory: it is mutable
+there). In every case the seed step reads `workspace.name` from `city.toml`: if
+it is set and differs from `spec.cityName`, the `City` goes `Failed`
+(`CityNameMismatch`) rather than probing a name that cannot match; if it is
+unset, the directory base name (`<cityName>`) is the name (the path above), and
+the supervisor is registered with the same name (G14). After that the operator never touches the directory: it is mutable
 state that the mayor and agents edit (formulas, orders, prompts), and a
 continuous sync would overwrite their work. Updating configuration is therefore
 done by the city itself, or by `gc reload`/a PR to the seed repository followed
@@ -475,9 +493,12 @@ mutations are signed **(unverified, Q4)** decides how much option 2 costs.
 
 1. `City` created → finalizer added → PVC (or `existingClaim` check) → ServiceAccounts/Roles → Dolt (`Managed` only, wait Ready).
 2. StatefulSet created; `status.phase = Seeding` while the init container runs.
-3. Supervisor starts; `Starting` until the readiness probe passes (up to
-   `startupBudget`). During this window `/v0/city/<name>/…` answers 404 (P2) and
-   nothing is restarted.
+3. Supervisor starts; `Starting` until the readiness probe passes. During
+   this window `/v0/city/<cityName>/…` answers 404 (P2) and nothing is
+   restarted. The operator times the window itself (`startupBudget`, §7.3):
+   past the budget the `City` is `Degraded` (`StartupTimeout`) and an Event is
+   emitted; nothing is restarted, because a city stuck in `adopting_sessions`
+   is a human's call, not a probe's.
 4. Readiness passes → `Ready`; then the mayor wake (§10).
 
 ### 8.2 Pod restart (crash, OOM, eviction, node drain)
@@ -504,7 +525,7 @@ stage-2 test.
 3. New supervisor starts, adopts sessions, opens the city, mayor woken for the
    new Pod.
 
-The operator never changes the image on its own; `versions` only detects drift.
+The operator never changes the image on its own; `versions.gc` only detects drift (from stage 4).
 Rollback is changing `spec.image` back. A schema or on-disk migration done by a
 newer `gc` is not undone by that — the upgrade note must say so, and `suspend`
 plus a volume snapshot (§9) is the safe precaution.
@@ -578,7 +599,7 @@ beyond the termination grace period.
 
 | Path | Content | Survives | Notes |
 |---|---|---|---|
-| `/city` | `city.toml`, `pack.toml`, `.gc/` (runtime, cache, services), prompts, formulas, orders, hooks — `internal/citylayout/layout.go:13-32`, `runtime.go:14-20` | volume | mutable by the mayor and agents |
+| `/cities/<cityName>` | `city.toml`, `pack.toml`, `.gc/` (runtime, cache, services), prompts, formulas, orders, hooks — `internal/citylayout/layout.go:13-32`, `runtime.go:14-20` | volume | mutable by the mayor and agents |
 | `/gc-home` (`GC_HOME`) | machine-wide registry, `supervisor.toml`, `secrets.env` | volume | `secrets.env` is credential material: never copied into any `status`, log or backup that leaves the namespace |
 | `home/` | the mayor's home, including its conversation/session files in `Local` mode | volume | what makes "resume" possible after a restart; lost if it is an `emptyDir` |
 | Dolt data | beads | Dolt's own volume | `Managed`: operator StatefulSet's PVC; `External`: not ours |
@@ -618,7 +639,7 @@ the test city in stage 4. Decision for the owner (see the report).
 **What the operator does for the mayor** (the same in both models):
 
 1. Wait until the city is open (readiness).
-2. Request wake of `mayor.session`. The route is `POST …/session/{id}/wake`
+2. Request wake of `mayor.session` (route under `/v0/city/<cityName>/`). The route is `POST …/session/{id}/wake`
    (`supervisor_city_routes.go:466`); its documented refusals include
    "wake-will-not-start" cases (`:467-471`), which the operator surfaces as a
    `MayorAwake=False` reason, never as a retry storm. The first thing to check
@@ -684,7 +705,7 @@ not permitted to use.
   drop ALL, `RuntimeDefault` seccomp — matching what the provider already does for
   agent Pods (`internal/runtime/k8s/AGENTS.md`). The legacy `LINUX_USERNAME` path
   needs UID 0 and is **not** supported by the operator.
-- **Supply chain.** Images by digest where possible; `versions` drift is a
+- **Supply chain.** Images by digest where possible; `versions.gc` drift is a
   condition, not an auto-update.
 - **The API plane.** Loopback until stage 4. Then: write-auth required and a
   verify key from a Secret, read-auth optional (`internal/supervisor/config.go:41-70`),
@@ -760,10 +781,10 @@ small and uses the stock `gc`.
 
 | Stage | Delivers | Test on kind |
 |---|---|---|
-| **1 — `City` and a correct supervisor** | CRD, controller skeleton; `City` → StatefulSet (1), PVC, ServiceAccounts/Roles, headless Service; `Managed` and `External` Dolt; seed from `configMap`/`existing`; exec probes (§7.3); `StoreReachable` condition; `City.status` | apply a `City`; Pod becomes Ready only when the city is open (404 → 200 on `/v0/city/<name>/health`); block Dolt → `StoreReachable=False`, Pod **not** restarted; kill the Pod → comes back on the same volume; delete → PVC retained |
+| **1 — `City` and a correct supervisor** | CRD, controller skeleton; `City` → StatefulSet (1), PVC, ServiceAccounts/Roles, headless Service; `Managed` and `External` Dolt; seed from `configMap`/`existing`; exec probes (§7.3); `StoreReachable` condition; `City.status` | apply a `City`; Pod becomes Ready only when the city is open (404 → 200 on `/v0/city/<cityName>/health`); block Dolt → `StoreReachable=False`, Pod **not** restarted; kill the Pod → comes back on the same volume; delete → PVC retained |
 | **2 — Sweep, upgrade, admission** | dead-Pod sweep (§8.5); image update with preserved sessions (§8.3); `git` seed; webhook rejecting a second City per namespace; Helm chart | create Failed agent Pods → swept after TTL, Running untouched; update `spec.image` → one supervisor at all times, sessions adopted; confirm the sweep need empirically (no sweeper in provider) |
 | **3 — Mayor recovery (in-Pod)** | wake + note once per Pod instance via the smallest sidecar; `MayorAwake` | restart the Pod: mayor woken once, note delivered once; second restart again once |
-| **4 — API control plane** | non-loopback bind, write-auth key, operator-signed grants, `NetworkPolicy`; wake/note over the API; `startupPhase` in status | same as 3 without the sidecar; wrong key → refused; second City gets its own key |
+| **4 — API control plane** | non-loopback bind, write-auth key, operator-signed grants, `NetworkPolicy`; wake/note over the API; `startupPhase`, `supervisor.version` and `VersionInSync` in status | same as 3 without the sidecar; wrong key → refused; second City gets its own key |
 | **5 — Backup, restore, `AgentPod` mayor** | snapshot schedule; `CityRestore` if needed; `mayor.mode: AgentPod` behind G13 | snapshot → delete → restore; mayor survives a supervisor restart |
 
 Order with `gc` changes: G1, G2, G3 ideally land before stage 2's webhook is
