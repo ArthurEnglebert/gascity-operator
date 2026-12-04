@@ -419,7 +419,7 @@ each supervisor here runs exactly one.
 
 ### 7.4 RBAC
 
-Two ServiceAccounts per city, both namespaced, nothing cluster-wide.
+Two ServiceAccounts per city, both namespaced. Their rules are the two ClusterRoles the chart ships (`gascity-supervisor`, `gascity-agent`), attached by a namespaced RoleBinding the operator creates (see "The operator's own" below), so the *grants* are namespace-local.
 
 **`<city>-supervisor`** — what the provider needs. Starting point: `contrib/k8s/controller-rbac.yaml`
 (pods get/list/watch/create/update/patch/delete; `pods/exec` create; `pods/log` get;
