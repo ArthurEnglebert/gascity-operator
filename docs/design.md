@@ -221,7 +221,7 @@ what "healthy" means.
 
 | Existing | What it gives | What is missing |
 |---|---|---|
-| `internal/runtime/k8s/` — native session provider | Agent Pods labelled `app=gc-agent`, `gc-session`, `gc-agent` with `RestartPolicy: Never` and no `ownerReferences` (`pod.go:628-650`); restricted-PSS defaults (`internal/runtime/k8s/AGENTS.md`); Secret projection (`internal/config/k8s_secret_projection.go`) | The listing is every Running `gc-agent` Pod of the namespace and says so in a comment (`provider.go:1002-1011`): not city-scoped, Running only; nothing sweeps dead Pods; no persistent volume for a session ([§11.2](#111-what-the-provider-does-today)) |
+| `internal/runtime/k8s/` — native session provider | Agent Pods labelled `app=gc-agent`, `gc-session`, `gc-agent` with `RestartPolicy: Never` and no `ownerReferences` (`pod.go:628-650`); restricted-PSS defaults (`internal/runtime/k8s/AGENTS.md`); Secret projection (`internal/config/k8s_secret_projection.go`) | The listing is every Running `gc-agent` Pod of the namespace and says so in a comment (`provider.go:1002-1011`): not city-scoped, Running only; nothing sweeps dead Pods; no persistent volume for a session ([§11.1](#111-what-the-provider-does-today)) |
 | `gc supervisor run` — a registry of cities | A registry (`$GC_HOME/cities.toml`, `internal/supervisor/registry.go`), `/v0/cities` with a `running` flag per city (`internal/api/supervisor.go:22-29`), per-city routes, per-city locks. It can host several cities; **the operator uses it with exactly one** | Facts in [§8.1](#81-what-gc-does-for-one-city) |
 | `contrib/k8s/*.yaml` | Namespace, `gc-controller` Role, agent Role (`rbac.yaml`), Dolt StatefulSet, event-cleanup CronJob | Examples to `kubectl apply`, not a lifecycle; `root` without a password |
 | `contrib/k8s/Dockerfile.controller`, `contrib/session-scripts/gc-controller-k8s` | A controller image with `tini` as PID 1 and a `deploy` verb that copies the city into a Pod | The image `CMD` ends in `gc start --foreground` (`Dockerfile.controller:67-75`), the *legacy standalone controller* (`cmd_start.go:459,562`), which runs **without the API**: the trial confirmed the API only comes with `gc supervisor run` |
@@ -989,7 +989,11 @@ operator reads, from the **city agent** inside the supervisor Pod on the loopbac
 
 **The gap.** `named_session_details` carries no template, no scope, no rig and nothing else; the
 agent derives the kind from the identity (`/` in it means a rig; otherwise the city mayor if it
-equals `mayors.citySession`, default `mayor`, else a subject). G26 asks for those fields.
+equals `mayors.citySession`, default `mayor`, else a subject). That is right for the sessions
+`ExpandGenericRigNamedSessions` expands; a named session imported from a pack can carry a qualified
+prefix (`SessionNameFor` cites `gastown.mayor`, `internal/agent/session_name.go:55-57`), which the
+rule would class as a subject, or as a rig if the prefix were a `/`: **a display error only, which G26
+settles**, and nothing in the operator's behaviour depends on the kind. G26 asks for those fields.
 `gc rig remove` **bypasses the API** (it edits `city.toml` and the site file, then asks for a
 reload, `cmd/gc/cmd_rig.go:1419-1486`), so a removal is seen only as an identity that
 disappears from the list.
@@ -1104,15 +1108,15 @@ parts marked ◆; the rest is read only.
 |---|---|
 | asleep by idle (`sleep_reason = idle`) | a user attached; a pending interaction; **assigned work**; an **explicit wake** (`gc session wake`, the wake API, `gc mail send --notify`); routed demand to the alias holder. **Unread mail alone does nothing** (the help of `gc mail send` says so) |
 | `on_demand`, never started | the same demand; `gc mail send --notify` **materializes** it (a pending create the controller starts) |
-| **suspended** by `gc session suspend` ◆ | **only `gc session wake`.** A mail with `--notify` is queued as a nudge and **does not wake it** (`WakeHeld`), as the trial saw (3 min); so does an assigned bead (the hold overrides it) |
+| **suspended** by `gc session suspend` ◆ | **only `gc session wake`.** By the code, a mail with `--notify` is queued as a nudge and **does not wake it** (`WakeHeld`), and nor does an assigned bead (the hold overrides it); **the trial saw a mail not wake a suspended mayor (3 min) but does not say whether it was sent with `--notify`** — without the flag the code agrees too |
 
 (`cmd/gc/cmd_mail.go:1878-1885`, `cmd/gc/cmd_nudge.go:1831,1887,2285-2366`, `internal/session/resume.go:86-104`,
 `cmd/gc/session_reconciler.go:1850-1900`, `cmd/gc/compute_awake_set.go:312-325,703-707`.)
 
 **Why the trial saw what it saw.**
 
-- *Mail to a suspended mayor did not wake it:* by design. A suspend is a hold for a hundred years and only
-  `wake` lifts it. The trial confirms the code.
+- *Mail to a suspended mayor did not wake it:* by design, with or without `--notify` (the trial's notes do not say which). A suspend is a hold for a hundred years and only
+  `wake` lifts it. The trial agrees with the code.
 - *`on_demand` plus `idle_timeout = "1m"` never slept (5 and 18 minutes):* **not established.** Two causes
   fit the code and neither was tested: (1) the content clock needs a ready prompt on screen and an idle
   snapshot of the pane, and a Claude session that never reads as idle falls through to a last-activity
@@ -1126,7 +1130,9 @@ parts marked ◆; the rest is read only.
   has neither `SnapshotIdle` nor a last-activity clock that a repainting TUI leaves quiet (inferred). The one
   class the capability rule lets sleep on a `timed_only` runtime is a non-interactive one, `attach = false`
   (`internal/config/session_sleep.go:163-171`), which means a lighter runtime without an attachable pane
-  (`internal/config/config.go:4102-4105`): not a mayor a person talks to. **Nothing here has been run on a Pod.**
+  (`internal/config/config.go:4102-4105`): not a mayor a person talks to. (Its sleep goes through another
+  path than the `detached_at` anchor, which `reconcileDetachedAtInfo` clears for that class,
+  `cmd/gc/session_sleep.go:270`; that path is not traced here, and does not change the conclusion.) **Nothing here has been run on a Pod.**
 
 > **"Sleeps by itself, wakes when needed": not available today for a mayor in a Pod.** What exists is half
 > of it: waking *for work* (`mode = "on_demand"` and a bead assigned or routed to it) and, for a session that
@@ -1145,7 +1151,7 @@ parts marked ◆; the rest is read only.
 |---|---|---|
 | `Auto` (default; or the session is not listed) | **nothing** | `gc`'s own lifecycle decides (`mode`, demand, idle) |
 | `On` | `gc session wake <identity>` whenever the state is `suspended`, `asleep` or absent, and the wake is not refused | "keep it awake": a standing wish. It lifts a hold and **fights an idle sleep** the pack asked for; the agent retries at most once per minute and reports `MayorAwake=False` with the reason when `gc` refuses (`supervisor_city_routes.go:466-471`) |
-| `Off` | `gc session suspend <identity>` whenever the state is not `suspended` | "keep it off": a hold, which nothing wakes but `On`, `Auto` plus a manual `gc session wake`, or deleting the entry |
+| `Off` | `gc session suspend <identity>` whenever the state is not `suspended` | "keep it off": a hold, which nothing wakes but `On` or a manual `gc session wake`; `Auto`, or deleting the entry, leaves the hold in place and the agent does nothing |
 | `OnDemand` | **not accepted in v1alpha1** (CRD validation) | reserved for when `gc` sleeps by itself on a Pod (G27, G28): it would be `Auto` with the right `mode` and sleep policy, written **by the owner in the pack**, not by the operator |
 
 `state: Off` then `state: Auto` leaves the hold in place; **only an explicit `On` (or a
