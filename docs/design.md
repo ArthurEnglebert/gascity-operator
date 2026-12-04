@@ -83,7 +83,9 @@ Three rules from revision 1 still shape everything:
    creating and deleting agent Pods. The operator only does what an *operator
    of the cluster* does by hand today. It does not create or stop agent Pods
    (it removes terminated ones, [§12.5](#125-cleaning-up-terminated-agent-pods)),
-   never reads the value of a Secret, and does not enter Pods.
+   never reads the value of a Secret (a commitment about its **code**, not an RBAC
+   limit: [§10.3](#103-rbac) says what the rights do and do not prevent), and does
+   not enter Pods.
 2. **The city stays a directory.** `engdocs/design/machine-wide-supervisor-v0.md:504`
    rejected "Cities as CRDs" because it would replace the directory with a
    database. This proposal does not: a `City` object says *where a directory
@@ -146,7 +148,8 @@ what "healthy" means.
   are persistent; beads are in Dolt; both snapshot-able.
 - **G-7 Least privilege.** The operator, the supervisors, the mayor and the agent
   Pods get the smallest RBAC that works; a city's account sees only its databases;
-  Secrets are referenced, never copied.
+  Secrets are referenced, never copied, and the operator's code reads none (a
+  commitment of behaviour, qualified in [§10.3](#103-rbac)).
 - **G-8 Testable on kind.** Every delivery stage ([§17](#17-delivery-plan)) runs on
   a `kind` cluster; `contrib/k8s/kind/harness.sh` already shows how.
 
@@ -270,9 +273,10 @@ candidates and keep three. For each, what could have stayed a field:
 The API group below, `gascity.com`, is a placeholder: **the group name and the
 `v1alpha1` version are the maintainers' call.**
 
-**Defaults that make a city a few lines.** The chart can create, in an owner's
+**Defaults that make a city a few lines.** The install bundle can create, in an owner's
 namespace, a `DoltCluster` and a `SupervisorPool` both named `default`
-(`defaults.create: true`, on in the chart). A `City` without `dolt.clusterRef`
+(`defaults.create: true`): a kustomize base in stage 1, a value of the Helm chart
+from stage 2. A `City` without `dolt.clusterRef`
 or `poolRef` uses those two. Without them the `City` stays `Pending` with reason
 `NoPool` or `NoDolt`; the operator never creates a pool or a Dolt on its own
 because a `City` was applied (an object a user did not write is an object a user
@@ -325,10 +329,10 @@ error body from Dolt (which can quote them).
 | `versions.gc` | string, optional | Compared with `/health` `version` (`huma_handlers_supervisor.go:286`), reported by the pool agent ([§10.5](#105-control-path)); raises a condition on drift. Informational: the image decides what runs. `versions.bd` stays **dropped** (`/health` does not report it, `huma_handlers_supervisor.go:40-46`). |
 | `replicas` | int, default `1` | Replicas are **not interchangeable** ([§8.2](#82-why-replicas-are-not-interchangeable)). Lowering the count is refused while a replica still hosts a city ([§8.5](#85-adding-and-removing-a-replica)). |
 | `autoscale` | `{enabled: bool, maxReplicas: int}`, default off | When on, the operator raises `replicas` by one when a city cannot be placed ([§9.3](#93-when-no-replica-has-room)). **It never lowers it.** |
-| `capacity` | `{maxCitiesPerReplica: int, maxSessionsPerReplica: int}` | The placement ceiling ([§9.1](#91-the-default-rule)). **`maxCitiesPerReplica` is capped at `1` by admission until the city label exists in `gc` (G3)** ([§8.1](#81-what-gc-does-today-for-several-cities)); the default is `1`. |
+| `capacity` | `{maxCitiesPerReplica: int, maxSessionsPerReplica: int}` | The placement ceiling ([§9.1](#91-the-default-rule)). **`maxCitiesPerReplica` is capped at `1` until the city label exists in `gc` (G3)** (a schema bound in stage 1, the webhook from stage 2) ([§8.1](#81-what-gc-does-today-for-several-cities)); the default is `1`. |
 | `storage` | `{size, storageClassName, accessMode, reclaimPolicy}` | One claim **per ordinal** (`volumeClaimTemplates`), `ReadWriteOnce` default; `ReadWriteOncePod` is *not* offered: it is no fence for a lost node ([§12.4](#124-node-loss-and-the-lease)), and a restore or copy Job that has to read the volume while the supervisor Pod holds it could never mount it. |
 | `supervisor` | `{resources, nodeSelector, tolerations, affinity, envFrom, terminationGracePeriodSeconds, startupBudget}` | Settings of the supervisor Pod. `envFrom` takes Secret references for provider credentials (a long-lived model token) shared by the pool's cities. `terminationGracePeriodSeconds` default 60 (must exceed `daemon.shutdown_timeout` + 15 s, `config.go:2973-2990`). `startupBudget` default `30m`: an **operator-side timer**, never a restart ([§10.2](#102-probes--and-what-they-are-wired-to)). |
-| `agentDefaults` | `{image, prebaked, resources, priorityClassName, nodeSelector, tolerations, affinity, podSecurity, namespace, cleanup}` | Settings of the agent Pods **and of the mayor Pod** the provider creates, projected to the `GC_K8S_*` variables of the supervisor process (`config.go:2026-2065`; `provider.go:90-161`). **They are on the pool, not on the city, because they are process environment**: the provider is built once per city but reads namespace, image, resources and scheduling from the supervisor's environment, and the `[session.k8s]` keys of those names are read by no non-test code (`provider.go:121-161`, `cmd/gc/providers.go:1426-1428`). Cities in one supervisor therefore share them until G20. `cleanup: {failedPodTTL: 1h, succeededPodTTL: 10m}`. |
+| `agentDefaults` | `{image, prebaked, resources, priorityClassName, nodeSelector, tolerations, affinity, podSecurity, cleanup}` | Settings of the agent Pods **and of the mayor Pod** the provider creates, projected to the `GC_K8S_*` variables of the supervisor process (`config.go:2026-2065`; `provider.go:90-161`). **They are on the pool, not on the city, because they are process environment**: the provider is built once per city but reads namespace, image, resources and scheduling from the supervisor's environment, and the `[session.k8s]` keys of those names are read by no non-test code (`provider.go:121-161`, `cmd/gc/providers.go:1426-1428`). Cities in one supervisor therefore share them until G20. **The agent namespace is not a field: it is always the pool's own namespace** (`GC_K8S_NAMESPACE` comes from the Pod's own namespace by the downward API). Everything the agent and mayor Pods need is local to one namespace — the mayor claim `<city>-mayor-home`, the projected Secrets (`agents.secretMounts`, resolved only in the owner's namespace, [§14](#14-owners-and-security)), the `<pool>-agent` ServiceAccount, the supervisor's `pods` rights (a namespaced RoleBinding) and Dolt's `NetworkPolicy` — so a different agent namespace would need cross-namespace RBAC, claims, Secrets and policies, which this design does not do. `cleanup: {failedPodTTL: 1h, succeededPodTTL: 10m}`. |
 | `secretMounts` | []{secret, mountPath} | Secrets mounted **into the supervisor Pod**, e.g. credentials for a private `git` seed. Pod volumes are fixed at Pod creation, so changing this list rolls the replicas; a `City` may only name a Secret listed here ([§10.4](#104-the-pool-agent)). |
 | `recovery` | `{nodeLoss: Wait \| ForceDeleteAfter, forceDeleteAfter: duration, lease{duration, renewDeadline, retryPeriod}}` | [§12.4](#124-node-loss-and-the-lease). Defaults: `Wait`; lease `120s` / `90s` / `15s` (why long: [§12.4](#124-node-loss-and-the-lease)). |
 | `suspend` | bool | Scale to zero, sessions preserved (SIGTERM mode `preserve`, `cmd_supervisor.go:325,454`). |
@@ -412,7 +416,7 @@ Secret value, an error body from the supervisor or Dolt, or a session transcript
 
 ### 6.5 The minimal city, and complete examples
 
-**One city, everything default** (the chart created `default` of both kinds):
+**One city, everything default** (the install bundle created `default` of both kinds):
 
 ```yaml
 apiVersion: gascity.com/v1alpha1
@@ -427,7 +431,7 @@ the `default` Dolt; a place on a `default` replica (the first one with room,
 [§9](#91-the-default-rule)); `/cities/example-city` seeded from `git`; a 5 Gi
 mayor volume; the mayor woken after every start with the default note.
 
-**The three objects of a small installation, with the chart's defaults spelled out:**
+**The three objects of a small installation, with the bundle's defaults spelled out:**
 
 ```yaml
 apiVersion: gascity.com/v1alpha1
@@ -765,20 +769,27 @@ All of this is read from the code at `a34ec5761`; nothing was run.
 
 **Consequence for the pool, and the line it draws.** Registering and starting
 several cities in one supervisor works today. **Running them with the Kubernetes
-provider in one namespace does not**, because of the last row. Since the pool's
-agent Pods, and the mayor Pods, are created in `agentDefaults.namespace`, which
-is a process-wide setting, **until `gc` labels Pods with their city and scopes
-listing, stop and adoption by it (G3) the pool is limited to one city per
-replica and one replica per agent namespace**. The operator enforces it:
-admission caps `capacity.maxCitiesPerReplica` at `1`, and a second pool, or a
-second replica, in a namespace that shares its agent namespace is rejected
-([§17](#17-delivery-plan), stage 1). A pool of `replicas: n` in one namespace
-therefore waits for G3 too: replicas of one pool share an agent namespace, so
-their cities' `mayor` Pods collide exactly like two cities of one supervisor.
-(Stage 1 is still the new shape — pool, Dolt, mayor Pod, lease — with one
-replica and one city; what G3 buys is the second.) `contrib`'s workaround, a
-city name in `session_template`, only avoids the *name* clash, not the listing,
-the stop or the adoption; the seed sets it anyway as a second line of defence.
+provider in one namespace does not**, because of the last row. The pool's agent
+Pods and mayor Pods are created in the pool's own namespace (a pool field is not
+offered: [§6.3](#63-supervisorpool), `agentDefaults`), so **until `gc` labels Pods
+with their city and scopes listing, stop and adoption by it (G3) there is one city
+per replica, one replica per pool and one pool per namespace**. Replicas of one
+pool share the namespace, so their cities' `mayor` Pods would collide exactly
+like two cities of one supervisor; a second pool in the namespace would too.
+(Stage 1 is still the new shape — pool, Dolt, mayor Pod, lease — with one replica
+and one city; what G3 buys is the second.) **How stage 1 keeps these bounds
+without an admission webhook** (the webhook is stage 2): the CRD schema carries
+them as validation — `capacity.maxCitiesPerReplica` and `replicas` have
+`maximum: 1` (a CEL rule on the CRD, removed in the release that depends on G3);
+`poolRef` and `clusterRef` are name-only references, so they can only name an
+object of the same namespace by construction; and **the controller refuses the
+rest by condition**: a second `SupervisorPool` in a namespace gets `Ready=False`,
+reason `OnlyOnePoolPerNamespace`, and creates nothing (the older one by
+`creationTimestamp` wins). Stage 2's webhook only moves the same refusals to
+admission time, where the user sees them before the object exists. `contrib`'s
+workaround, a city name in `session_template`, only avoids the *name* clash, not
+the listing, the stop or the adoption; the seed sets it anyway as a second line
+of defence.
 
 ### 8.2 Why replicas are not interchangeable
 
@@ -1067,10 +1078,19 @@ first draft wants, so the real rules are:
   (`gascity-supervisor`, `gascity-provisioner`) and the operator is granted
   **`bind`** on `clusterroles`, restricted by `resourceNames` to exactly those, and
   creates namespaced **RoleBindings**. The operator holds `leases` itself.
-- **Secrets: none.** The operator creates no Secret and reads none: the bootstrap
-  Job generates the admin Secret, the provisioner Job writes the per-replica
-  Secrets. (Revision 1 granted `create` plus `get/update/delete` by name for a
-  write-auth key; with no operator-held key that is gone.)
+- **Secrets: no verb for the operator, and that is a commitment, not a boundary.**
+  The operator's ClusterRole has no `secrets` rule, its code creates no Secret and
+  reads none: the bootstrap Job generates the admin Secret, the provisioner Job writes
+  the per-replica Secrets. (Revision 1 granted `create` plus `get/update/delete` by
+  name for a write-auth key; with no operator-held key that is gone.) **But the
+  operator can create a Job or a StatefulSet that runs under `<dolt>-provisioner`,
+  and it holds `bind` on `gascity-provisioner`; in Kubernetes the right to create a
+  Pod with a ServiceAccount is that ServiceAccount's rights.** A compromised
+  operator can therefore read every Secret of the namespaces it manages. What we
+  guarantee is that *the operator's own code* never reads a Secret value, so no
+  Secret can leak through its logs, Events or `status`; what bounds the damage of a
+  compromise is the deployment choice of [§14](#14-owners-and-security)
+  (`--watch-namespace`, one operator per tenant), not RBAC.
 - **Pods.** `get/list/watch/delete` on Pods (agent-Pod sweep, [§12.5](#125-cleaning-up-terminated-agent-pods);
   force deletion of a supervisor Pod, [§12.4](#124-node-loss-and-the-lease)); `get/list/watch` on
   Nodes (node loss) and on PersistentVolumes and StorageClasses (**to refuse
@@ -1594,9 +1614,13 @@ deployed once per cluster (its ClusterRole then applies to every namespace,
 [§10.3](#103-rbac)) or once per tenant with `--watch-namespace`; multi-owner
 clusters should use the second.
 
-- **Operator privileges.** §10.3: no cluster-admin, no `pods/exec`, **no Secret
-  access of any kind**, `bind` on the shipped ClusterRoles. The provisioner and
-  bootstrap Jobs hold namespace-wide Secret access for the seconds they run.
+- **Operator privileges.** §10.3: no cluster-admin, no `pods/exec`, **no `secrets`
+  rule in its own ClusterRole**, `bind` on the shipped ClusterRoles. That is a
+  limit of what its *code* does, not of what a compromised operator could do: it
+  can run a Job under `<dolt>-provisioner`, which holds namespace-wide Secret access
+  for the seconds it runs, so a compromised operator can reach every Secret of the
+  namespaces it manages (§10.3). Multi-owner clusters limit that with one operator
+  per tenant.
 - **Dolt isolation.** A city's account sees only the databases it was granted,
   one literal grant each, no global privilege (*tested on 2.4.1*, §7.2). The shared
   administration account exists only in the admin Secret. The Dolt port admits only
@@ -1638,8 +1662,9 @@ clusters should use the second.
   remote reads).
 - **Admission.** An operator-level allow-list (`allowedImages`, `allowedGitHosts`,
   `allowedStorageClasses`) so a tenant cannot point a pool at an arbitrary image
-  with the operator's identity; **a second pool, or a second replica, in a
-  namespace sharing an agent namespace is rejected until G3** (§8.1).
+  with the operator's identity; **a second pool in a namespace, or a second replica
+  of a pool, is refused until G3** (§8.1: by the CRD schema and a controller
+  condition in stage 1, by this webhook from stage 2).
 
 ---
 
@@ -1738,8 +1763,8 @@ pin Dolt 2.6.0 and `bd` 1.3.4 (§7.6).
 
 | Stage | Delivers | Needs from `gc` (our copy first) | Test on kind |
 |---|---|---|---|
-| **1 — One city in the new shape** | The three CRDs (`servers: 1`, `replication: None`, `replicas: 1`, `maxCitiesPerReplica: 1`); `defaults.create`; bootstrap and provisioner Jobs; managed Dolt with `gc_admin` and no `root@%`; per-city database, account and literal grants; per-replica Secret and the city's `.beads/.env`; the pool agent (lease, seed, overlay, register, wake and note, `/state`); probes (§10.2); `StoreReachable` and `credentialsOK`; mayor claim; `NetworkPolicy`s; narrowed RBAC; `City.status` | **G9, G13, G21** (▲); **G11 and G14** if the smoke or U1 fail | Apply the three objects → Dolt Ready; the city's account sees **only** its databases (a second database made by hand is invisible and `USE` is denied); the Pod is Ready only when the city is `running` (§10.2); **the seed sequence of U1 works non-interactively and is named**; block Dolt → `StoreReachable=False`, nothing restarted; delete the supervisor Pod → back on the same claim, registry intact, city re-registered, mayor woken and noted **once**; delete the mayor Pod → back with the same home (and, with G21, the same conversation); **the mayor smoke: every command of §11.3's table run from the mayor Pod, pass/fail recorded**; rotate the credentials once and record what breaks (U14); `migrations` as the city account (U16); no outbound usage statistics; the narrowed RBAC runs the whole city; delete the `City` → account dropped, database, directory and mayor volume kept |
-| **2 — Sweep, update, lease, admission** | Dead-Pod sweep (§12.5); rolling update with preserved sessions (§12.3); `git` seed with credentials from the pool's `secretMounts`; admission webhook (caps, same-namespace references, allow-lists); Helm chart; **the lease and `ForceDeleteAfter`** with refusal on node-local volumes (§12.4); `rotateOnTakeover` option | G5 | Failed agent Pods swept after the TTL, Running untouched; stop the kind node under a running agent Pod and record what `gc` does (U10); update `spec.image` → one supervisor at all times, lease released and taken at once, sessions adopted; **pause the node's container: the old agent kills `gc` within `renewDeadline` + 1 s of its last sent renewal, the newcomer starts no earlier than `duration` after its first sight of the last record, never two writers; measure both gaps and read client-go's renewal loop to settle the `RetryPeriod + RenewDeadline` question**; a `local-path` volume → `NodeLossSafe=False`, `Wait`; an API-server outage longer than `renewDeadline` stops the supervisors and they come back |
+| **1 — One city in the new shape** | The three CRDs (`servers: 1`, `replication: None`, `replicas: 1`, `maxCitiesPerReplica: 1`, bounds in the CRD schema); **install manifests (kustomize) with `defaults.create`**, and the controller's refusals of §8.1 (a second pool per namespace); bootstrap and provisioner Jobs; managed Dolt with `gc_admin` and no `root@%`; per-city database, account and literal grants; per-replica Secret and the city's `.beads/.env`; the pool agent (lease, seed, overlay, register, wake and note, `/state`); probes (§10.2); `StoreReachable` and `credentialsOK`; mayor claim; `NetworkPolicy`s; narrowed RBAC; `City.status` | **G9, G13, G21** (▲); **G11 and G14** if the smoke or U1 fail | Apply the three objects → Dolt Ready; the city's account sees **only** its databases (a second database made by hand is invisible and `USE` is denied); the Pod is Ready only when the city is `running` (§10.2); **the seed sequence of U1 works non-interactively and is named**; block Dolt → `StoreReachable=False`, nothing restarted; delete the supervisor Pod → back on the same claim, registry intact, city re-registered, mayor woken and noted **once**; delete the mayor Pod → back with the same home (and, with G21, the same conversation); **the mayor smoke: every command of §11.3's table run from the mayor Pod, pass/fail recorded**; rotate the credentials once and record what breaks (U14); `migrations` as the city account (U16); no outbound usage statistics; the narrowed RBAC runs the whole city; delete the `City` → account dropped, database, directory and mayor volume kept |
+| **2 — Sweep, update, lease, admission** | Dead-Pod sweep (§12.5); rolling update with preserved sessions (§12.3); `git` seed with credentials from the pool's `secretMounts`; admission webhook (the same bounds at admission time, allow-lists); the Helm chart (the kustomize bundle of stage 1 stays supported); **the lease and `ForceDeleteAfter`** with refusal on node-local volumes (§12.4); `rotateOnTakeover` option | G5 | Failed agent Pods swept after the TTL, Running untouched; stop the kind node under a running agent Pod and record what `gc` does (U10); update `spec.image` → one supervisor at all times, lease released and taken at once, sessions adopted; **pause the node's container: the old agent kills `gc` within `renewDeadline` + 1 s of its last sent renewal, the newcomer starts no earlier than `duration` after its first sight of the last record, never two writers; measure both gaps and read client-go's renewal loop to settle the `RetryPeriod + RenewDeadline` question**; a `local-path` volume → `NodeLossSafe=False`, `Wait`; an API-server outage longer than `renewDeadline` stops the supervisors and they come back |
 | **3 — Several cities per supervisor and per pool** | Placement (§9), `maxCitiesPerReplica` above 1, `autoscale`, `replicas > 1`, `sessionWeight`, per-city sweep counts | **G3** (▲), **G19**, G5; G20 optional | Two cities on one replica: stopping A leaves B's mayor Pod and agent Pods untouched, adoption does not cross; add a third city to a **running** replica without restarting the supervisor; a city with no room → `Pending: NoCapacity` → autoscale adds a replica → placed; two cities with a rig of the same prefix on one Dolt: refused or isolated |
 | **4 — Move, scale-down, remote mayor** | Move (§9.4), replica removal (§8.5), `versions.gc` and `VersionInSync`, **Path B transport** (TLS sidecar, write-auth, mayor context) if the stage-1 smoke demanded it | G11 in full (if B), **G24**, G22 optional | Move a city: sessions stop, directory copied, registered on the target, Dolt unchanged, mayor conversation kept; abort mid-move restores the source; lower `replicas` blocked then allowed; wrong key refused; the mayor's CLI mutation works through the context |
 | **5 — Dolt partitions and replication, backup, restore** | `servers > 1` and the migration of a city between servers; `replication: Standby` with operator-assisted promotion; snapshot schedules; `CityRestore` if needed | none known | Two servers: cities spread, one city migrated; a standby takes over after a manual promotion; snapshot → delete → restore; Dolt snapshot restore (U8) |
