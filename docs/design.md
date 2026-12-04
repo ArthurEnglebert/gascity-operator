@@ -71,8 +71,9 @@ What changed since revision 1, and where each point is argued:
 6. **Several cities per supervisor are blocked by `gc` today** (agent Pods carry
    no city label; the provider's listing, stop and adoption are namespace-wide,
    [§8.1](#81-what-gc-does-today-for-several-cities)). The first stage therefore
-   places one city per replica; the second city per replica arrives with the
-   label ([§17](#17-delivery-plan)).
+   has one city per replica, one replica per pool and one pool per namespace; the
+   second city, and the second replica, arrive with the label
+   ([§17](#17-delivery-plan)).
 7. **The control path shrinks**: the API stays on the loopback, the operator does
    not call it; a small *pool agent* inside the supervisor Pod seeds, registers,
    wakes and reports ([§10.4](#104-the-pool-agent), [§10.5](#105-control-path)).
@@ -292,7 +293,7 @@ does not own).
 | Field | Type | Meaning |
 |---|---|---|
 | `mode` | `Managed` (default) \| `External` | |
-| `version` | string, default = the version the operator release pins (≥ `2.6.0`) | Image tag of `dolthub/dolt`. **Minimum 2.6.0** ([§7.6](#76-versions)); a lower value is refused at admission. |
+| `version` | string, default = the version the operator release pins (≥ `2.6.0`) | Image tag of `dolthub/dolt`. **Minimum 2.6.0** ([§7.6](#76-versions)); a lower value is refused (a CEL rule on the CRD; the webhook of stage 2 adds the message). |
 | `image` | string, optional | Overrides the registry/repository; the tag still comes from `version`. |
 | `servers` | int, default `1` | The **partitions**: how many Dolt servers (StatefulSet ordinals) the databases are spread over. A city lives on exactly one server ([§7.3](#73-partitions)). **v1alpha1 accepts only `1` until stage 5**; the field exists so that adding servers is not a schema change. |
 | `replication` | `{mode: None \| Standby, standbys: int}`, default `None` | Per server: a standby copy for failover ([§7.4](#74-replication)). **v1alpha1 accepts only `None` until stage 5.** |
@@ -333,7 +334,7 @@ error body from Dolt (which can quote them).
 | `autoscale` | `{enabled: bool, maxReplicas: int}`, default off | When on, the operator raises `replicas` by one when a city cannot be placed ([§9.3](#93-when-no-replica-has-room)). **It never lowers it.** |
 | `capacity` | `{maxCitiesPerReplica: int, maxSessionsPerReplica: int}` | The placement ceiling ([§9.1](#91-the-default-rule)). **`maxCitiesPerReplica` is capped at `1` until the city label exists in `gc` (G3)** (a schema bound in stage 1, the webhook from stage 2) ([§8.1](#81-what-gc-does-today-for-several-cities)); the default is `1`. |
 | `storage` | `{size, storageClassName, accessMode, reclaimPolicy}` | One claim **per ordinal** (`volumeClaimTemplates`), `ReadWriteOnce` default; `ReadWriteOncePod` is *not* offered: it is no fence for a lost node ([§12.4](#124-node-loss-and-the-lease)), and a restore or copy Job that has to read the volume while the supervisor Pod holds it could never mount it. |
-| `supervisor` | `{resources, nodeSelector, tolerations, affinity, envFrom, terminationGracePeriodSeconds, startupBudget}` | Settings of the supervisor Pod. `envFrom` takes Secret references for provider credentials (a long-lived model token) shared by the pool's cities. `terminationGracePeriodSeconds` default 60 (must exceed `daemon.shutdown_timeout` + 15 s, `config.go:2973-2990`). `startupBudget` default `30m`: an **operator-side timer**, never a restart ([§10.2](#102-probes--and-what-they-are-wired-to)). |
+| `supervisor` | `{resources, nodeSelector, tolerations, affinity, envFrom, terminationGracePeriodSeconds, startupBudget}` | Settings of the supervisor Pod. `envFrom` takes Secret references for provider credentials (a long-lived model token) shared by the pool's cities. `terminationGracePeriodSeconds` default 60 (must exceed `daemon.shutdown_timeout` + 15 s, `config.go:2973-2990`) **for one city: on SIGTERM the cities stop one after another** (§8.1), so the grace period must grow with `maxCitiesPerReplica`; it makes no difference while a replica holds one city (stages 1–2), and the pool agent **relays SIGTERM to `gc` and waits for it to exit before it releases the lease**. `startupBudget` default `30m`: an **operator-side timer**, never a restart ([§10.2](#102-probes--and-what-they-are-wired-to)). |
 | `agentDefaults` | `{image, prebaked, resources, priorityClassName, nodeSelector, tolerations, affinity, podSecurity, cleanup}` | Settings of the agent Pods **and of the mayor Pod** the provider creates, projected to the `GC_K8S_*` variables of the supervisor process (`config.go:2026-2065`; `provider.go:90-161`). **They are on the pool, not on the city, because they are process environment**: the provider is built once per city but reads namespace, image, resources and scheduling from the supervisor's environment, and the `[session.k8s]` keys of those names are read by no non-test code (`provider.go:121-161`, `cmd/gc/providers.go:1426-1428`). Cities in one supervisor therefore share them until G20. **The agent namespace is not a field: it is always the pool's own namespace** (`GC_K8S_NAMESPACE` comes from the Pod's own namespace by the downward API). Everything the agent and mayor Pods need is local to one namespace — the mayor claim `<city>-mayor-home`, the projected Secrets (`agents.secretMounts`, resolved only in the owner's namespace, [§14](#14-owners-and-security)), the `<pool>-agent` ServiceAccount, the supervisor's `pods` rights (a namespaced RoleBinding) and Dolt's `NetworkPolicy` — so a different agent namespace would need cross-namespace RBAC, claims, Secrets and policies, which this design does not do. `cleanup: {failedPodTTL: 1h, succeededPodTTL: 10m}`. |
 | `secretMounts` | []{secret, mountPath} | Secrets mounted **into the supervisor Pod**, e.g. credentials for a private `git` seed. Pod volumes are fixed at Pod creation, so changing this list rolls the replicas; a `City` may only name a Secret listed here ([§10.4](#104-the-pool-agent)). |
 | `recovery` | `{nodeLoss: Wait \| ForceDeleteAfter, forceDeleteAfter: duration, lease{duration, renewDeadline, retryPeriod}}` | [§12.4](#124-node-loss-and-the-lease). Defaults: `Wait`; lease `120s` / `90s` / `15s` (why long: [§12.4](#124-node-loss-and-the-lease)). |
@@ -364,8 +365,8 @@ of a Dolt, with its directory seeded once and its mayor in a Pod of its own.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `cityName` | string, default `metadata.name` | The name under which the supervisor knows the city, used in every `/v0/city/<cityName>/…` route. In `gc` it is `workspace.name`, else a `gc register --name` alias, else **the base name of the city directory** (`internal/cityinit/config.go:41-49`, `internal/supervisor/registry.go:102-113`), and must match `validCityName`. The operator makes it deterministic: the directory is `/cities/<cityName>` on the replica's volume, and the seed fails if `city.toml` has a conflicting `workspace.name` ([§10.4](#104-the-pool-agent)). Unique within a pool. |
-| `poolRef` | `{name}`, default `default` | Same namespace only (admission). |
+| `cityName` | string, default `metadata.name` | The name under which the supervisor knows the city, used in every `/v0/city/<cityName>/…` route. In `gc` it is a `gc register --name` alias if one was given, else the **site-bound workspace name** (`.gc/site.toml`), else the legacy `workspace.name` of `city.toml`, else **the base name of the city directory** (`cmd/gc/cmd_register.go:27-31`, `internal/config/site_binding.go:20,85`, `internal/cityinit/config.go:41-49`, `internal/supervisor/registry.go:102-113`), and must match `validCityName`. The operator makes it deterministic: the directory is `/cities/<cityName>` on the replica's volume, and the seed fails if `.gc/site.toml` or `city.toml` carries a conflicting workspace name ([§10.4](#104-the-pool-agent)). Unique within a pool. |
+| `poolRef` | `{name}`, default `default` | Same namespace only, by construction: a name-only reference. |
 | `placement` | `{replica: int}` | Optional **pin** to an ordinal. Changing it asks for a move ([§9.4](#94-moving-a-city)). Otherwise the operator chooses and records the choice in `status`. |
 | `capacity` | `{sessionWeight: int}`, default `10` | How much of a replica's `maxSessionsPerReplica` this city is expected to use. A hint, not a limit (`gc` has no per-city limit we know of). |
 | `dolt` | `{clusterRef: {name}, databases: []string}` | The managed Dolt (default `default`). The city's own database is always created; **`databases` lists additional database names the account must reach** — in practice the databases of the city's rigs, which `gc` names after each rig's issue prefix (`cmd/gc/beads_provider_lifecycle.go:928-959`) ([§7.2](#72-databases-and-accounts-per-city)). |
@@ -903,7 +904,7 @@ LeastCities` or `Pinned`) **before** anything is created for the city, and is
 
 There is **one pool per owner** and the owner is the namespace ([§14](#14-owners-and-security)):
 the cities of one person never land on a replica of another, because a `City`
-can only reference a pool of its own namespace (admission). Two owners who want
+can only reference a pool of its own namespace (name-only references). Two owners who want
 to share supervisors are not supported in v1alpha1: the isolation inside one
 supervisor is that of `machine-wide-supervisor-v0.md:397-422`, i.e. none.
 
@@ -933,7 +934,7 @@ the pool changes. **A placed city is never evicted to make room.** Until G3,
 `maxCitiesPerReplica` is `1`, so in stage 1 "no room" means "all replicas hold a
 city" and autoscale is the way to a second city **only after** the agent
 namespace limit of [§8.1](#81-what-gc-does-today-for-several-cities) is lifted:
-admission rejects `replicas > 1` until then.
+the schema bound (stage 1) and the webhook (stage 2) reject `replicas > 1` until then.
 
 ### 9.4 Moving a city
 
@@ -1118,8 +1119,12 @@ Secret, the `gc` CLI); the operator never enters the Pod. Its duties:
 3. **Seed**, once per city, when `/cities/<cityName>/city.toml` is absent:
    `git` (shallow clone, credentials from a file under `/secrets/<name>`, which
    must be in the pool's `secretMounts`), `configMap` (read by `get` through the
-   API), or `existing{}` (adopt, and check `city.toml` is there). It reads
-   `workspace.name` from `city.toml`: if it is set and differs from
+   API), or `existing{}` (adopt, and check `city.toml` is there). It reads the
+   workspace name from **both** `.gc/site.toml` (the site-bound name, which `gc`
+   prefers, `cmd/gc/cmd_register.go:27-31`) and `city.toml` (the legacy field; `gc`
+   warns that it is deprecated, `internal/config/site_binding.go:20,85`) — this
+   matters most for `existing{}`, whose directory may already carry either: if one
+   is set and differs from
    `spec.cityName` the `City` goes `Failed` (`CityNameMismatch`) instead of
    probing a name that cannot match.
 4. **Seed overlay** (the only time the operator writes configuration):
@@ -1143,7 +1148,12 @@ Secret, the `gc` CLI); the operator never enters the Pod. Its duties:
    `gc register /cities/<cityName> --name <cityName>`, which writes the registry,
    asks the **running** supervisor to reload and waits for the city to run
    (`cmd_supervisor_city.go:465-508`). For each registered city that is **no longer**
-   in the list: `gc unregister` (destructive, [§8.1](#81-what-gc-does-today-for-several-cities));
+   in the list: `gc unregister` (destructive, [§8.1](#81-what-gc-does-today-for-several-cities)) —
+   **but only on a list whose generation is strictly newer than the last one the
+   agent applied, and never on an empty list**: the projected ConfigMap refreshes
+   slowly and can be stale or momentarily empty, and an unregister stops the city's
+   sessions. The operator asks for a removal by bumping the generation with the city
+   gone (and, for a move or a deletion, by the explicit step of §9.4 / §12.6);
    a directory under `/cities` that no list names is renamed `<name>.orphan-<date>`,
    never registered. The agent reconciles every 30 s, which also repairs a
    registration the supervisor dropped after a missing directory (G23).
@@ -1402,7 +1412,7 @@ test. The wake and the note happen once per supervisor start ([§11.4](#114-waki
 **`SupervisorPool.spec.image`** → rolling update, **one ordinal at a time**:
 SIGTERM, `gc` stops without killing sessions (`cmd_supervisor.go:454-458`) within
 `terminationGracePeriodSeconds` (≥ `shutdown_timeout` + 15 s; the default config
-gives 20 s, `config.go:2988-2990`; operator default 60 s), the agent **releases the
+gives 20 s, `config.go:2988-2990`; operator default 60 s), the agent (which relayed the SIGTERM and waited for `gc` to exit) **releases the
 lease**, the old Pod is gone before the new one starts (StatefulSet semantics),
 the new agent takes the lease at once. A replica restarts all its cities, so the
 blast radius of an update is one replica's capacity; the next ordinal waits for
@@ -1585,8 +1595,10 @@ the *count per city* does, which is one more reason for G3.
 pool agent to `gc unregister` the city, which stops its sessions (destructive,
 [§8.1](#81-what-gc-does-today-for-several-cities); a mayor Pod goes with them);
 (2) removes the city's agent Pods from the agent namespace — they belong to the
-city being deleted (by name until G3: the names carry the city through
-`session_template`); (3) runs the provisioner Job in *drop* mode: the account is
+city being deleted (by **exact** name until G3: the names carry the city through
+`session_template` as `<city>-<agent>`, and a prefix match would catch another
+city's `<city>-v2-mayor`; harmless while an agent namespace holds one city, which is
+all it can until G3); (3) runs the provisioner Job in *drop* mode: the account is
 dropped, its key removed from the replica's Secret; (4) **keeps** the directory
 (renamed `<cityName>.retired-<date>`), the database and the mayor's volume;
 then releases the object. `Delete` also drops the database (listed ones
@@ -1628,7 +1640,7 @@ provisioner Job runs again and the file is rewritten.
 **One owner = one namespace.** A pool, its `DoltCluster` (one by default) and its
 cities live in one namespace; `Secret` references resolve **only within it**; a
 `City` may reference only a pool and a `DoltCluster` of its own namespace
-(admission). The pool is the unit of trust: within one supervisor there is no
+(name-only references). The pool is the unit of trust: within one supervisor there is no
 isolation between cities (`machine-wide-supervisor-v0.md:397-422`) — they share the
 process, its environment (`supervisor.envFrom`), the agent Pod settings, the
 service accounts and, on Path B, the mayor's signing key. **Two parties who do
@@ -1714,7 +1726,7 @@ last column.
 | **G11** | Remote support in the CLI for what a mayor uses: `gc bd`, `gc status`, `gc mail` (all), `gc handoff`, `gc agent add`, `gc session wake/submit/nudge`, `gc prime`, `gc hook` | table in §11.3 (`remote_target.go:135-137`; the routes exist, `supervisor_city_routes.go:223-266,364,408-471`) | **Prerequisite of stage 1 only if the mayor smoke fails on Path A**, and of Path B (stage 4). Minimal set from the failures. Carry first |
 | **G12** | Document, or expose a metric for, supervisor memory as a function of sessions; and a per-city session count | P5 anecdotal; the count route is not established (§9.2) | Now useful to placement and to `maxSessionsPerReplica` |
 | ▲ **G13** | **A persistent volume for a session** (a claim by name template mounted as the home of sessions marked persistent) | agent Pods have no PVC knob (§11.2: `pod.go:579-620`, `provider.go:88-161`) | **Prerequisite of stage 1** (the mayor's conversation). Carry first |
-| **G14** | A supported non-interactive way to register a city and seed `.beads` on a seeded directory | `cmd_register.go:22-33` "starts the supervisor if needed"; `POST /v0/city` scaffolds a *new* city (`:537-571`) | **Hot registration works today** (`cmd_supervisor_city.go:465-508`); what is left is the sequence that makes a *seeded* directory point at a given Dolt user and database (U1), proven by the stage-1 kind test; carry if the stock sequence fails |
+| **G14** | A supported non-interactive way to register a city and seed `.beads` on a seeded directory | `cmd_register.go:22-33` "starts the supervisor if needed"; `POST /v0/city` scaffolds a *new* city (`cmd/gc/cmd_supervisor_city.go:537-571`) | **Hot registration works today** (`cmd_supervisor_city.go:465-508`); what is left is the sequence that makes a *seeded* directory point at a given Dolt user and database (U1), proven by the stage-1 kind test; carry if the stock sequence fails |
 | **G15** | `contrib/k8s/Dockerfile.controller` runs the supported entrypoint | `CMD` is `gc start --foreground` (`:67-75`); the trial confirmed it serves no API | **Informational**: the operator ships its own image and pool agent |
 | **G16** | Per-phase timestamps in `/v0/cities` | `supervisor.go:21-29`, `city_registry.go:472-479` | Unchanged (tunes `startupBudget`) |
 | ~~G17~~ | The in-city client keeps working when write-auth is on | `internal/api/writeauth.go:16-27` | **Falls**: the API stays loopback and the mayor is not in the Pod (§10.5) |
