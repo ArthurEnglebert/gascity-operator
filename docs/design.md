@@ -1425,27 +1425,41 @@ recovery. The mechanism is **a lease, and the operator refuses it where the leas
 is not enough.**
 
 **The lease.** One `coordination.k8s.io/v1` Lease per ordinal, `<pool>-<n>`,
-created by the operator. The **pool agent** is the only holder, using the standard
-client-go leader-election algorithm (`LeaseDuration`, `RenewDeadline`,
-`RetryPeriod`; `ReleaseOnCancel`), whose two properties we want: a candidate
-decides the lease is free by **measuring locally** how long the record has not
-changed, not by comparing wall-clock stamps (no clock-synchronisation
-requirement), and a graceful stop releases the lease at once (rolling updates are
-not slowed down). Defaults `duration 120s`, `renewDeadline 90s`, `retryPeriod
-15s`.
+created by the operator. The **pool agent** is the only holder. It uses the
+Lease object and the acquisition rule of client-go's leader election — a
+candidate decides the lease is free by **measuring locally** how long the record
+has not changed, not by comparing wall-clock stamps (no clock-synchronisation
+requirement) — and a graceful stop **releases** the lease at once (rolling
+updates are not slowed down). **It does not use client-go's renewal loop for the
+kill**, and this is deliberate: that loop retries every `RetryPeriod` and gives up
+after `RenewDeadline`, so a holder can stay in place for up to `RetryPeriod +
+RenewDeadline` after its last successful renewal (105 s with the defaults below,
+leaving 15 s of margin instead of 30), and client-go says itself that it does not
+promise fencing. That description of client-go comes from a review that could not re-read its
+source here and is **to be confirmed in that source in stage 2**; the design does not depend on it
+because the agent keeps **its own timer**: it records the monotonic time taken
+*just before sending* each successful renewal, and a watchdog that wakes every
+second (`watchdogPeriod`, 1 s, not an API field) kills `gc` as soon as
+`now − lastRenewalSent > renewDeadline`, whatever the library's loop is doing.
+Defaults `duration 120s`, `renewDeadline 90s`, `retryPeriod 15s`.
 
 1. **The holder protects the directory.** A pool agent must hold the lease
-   **before it starts `gc supervisor run`**, and keeps renewing it. If it cannot
-   renew within `renewDeadline` — the API server unreachable, the node
-   partitioned — it **kills `gc` (SIGKILL)** and exits. A partitioned old
-   supervisor therefore stops at most `renewDeadline` after its last successful
-   renewal.
+   **before it starts `gc supervisor run`**, and keeps renewing it. If it has not
+   renewed within `renewDeadline` — the API server unreachable, the node
+   partitioned — its watchdog **kills `gc` (SIGKILL)** and the agent exits. A
+   partitioned old supervisor therefore stops at most `renewDeadline +
+   watchdogPeriod` after the instant its last successful renewal was *sent* (a
+   point no later than the one the API server recorded), plus the time to deliver
+   the signal.
 2. **The newcomer waits.** The recreated Pod's agent does not start `gc` until it
    has acquired the lease, i.e. until it has seen the record unchanged for
-   `duration`. Between the old holder's last renewal and the earliest takeover
-   there are `duration − renewDeadline` = **30 s** for the old holder to notice and
-   kill `gc` (local timers on both sides; no clock skew involved, but clock *rate*
-   differences and scheduling delays are).
+   `duration` **on its own clock, from its own first observation of that
+   record**, which is never earlier than the last renewal. Between the old
+   holder's last renewal and the earliest takeover there are at least
+   `duration − renewDeadline − watchdogPeriod` = **29 s** for the signal to land
+   (local timers on both sides; no clock skew involved, but clock *rate*
+   differences and scheduling delays are, and a stalled agent is the frozen-process
+   case below).
 3. **The operator's delete is conditional.** It force-deletes the replica's
    Pod only when **all** hold: the node (or the Pod) has been unreachable for
    `forceDeleteAfter`; **its own observation** of the Lease record shows no
@@ -1725,7 +1739,7 @@ pin Dolt 2.6.0 and `bd` 1.3.4 (§7.6).
 | Stage | Delivers | Needs from `gc` (our copy first) | Test on kind |
 |---|---|---|---|
 | **1 — One city in the new shape** | The three CRDs (`servers: 1`, `replication: None`, `replicas: 1`, `maxCitiesPerReplica: 1`); `defaults.create`; bootstrap and provisioner Jobs; managed Dolt with `gc_admin` and no `root@%`; per-city database, account and literal grants; per-replica Secret and the city's `.beads/.env`; the pool agent (lease, seed, overlay, register, wake and note, `/state`); probes (§10.2); `StoreReachable` and `credentialsOK`; mayor claim; `NetworkPolicy`s; narrowed RBAC; `City.status` | **G9, G13, G21** (▲); **G11 and G14** if the smoke or U1 fail | Apply the three objects → Dolt Ready; the city's account sees **only** its databases (a second database made by hand is invisible and `USE` is denied); the Pod is Ready only when the city is `running` (§10.2); **the seed sequence of U1 works non-interactively and is named**; block Dolt → `StoreReachable=False`, nothing restarted; delete the supervisor Pod → back on the same claim, registry intact, city re-registered, mayor woken and noted **once**; delete the mayor Pod → back with the same home (and, with G21, the same conversation); **the mayor smoke: every command of §11.3's table run from the mayor Pod, pass/fail recorded**; rotate the credentials once and record what breaks (U14); `migrations` as the city account (U16); no outbound usage statistics; the narrowed RBAC runs the whole city; delete the `City` → account dropped, database, directory and mayor volume kept |
-| **2 — Sweep, update, lease, admission** | Dead-Pod sweep (§12.5); rolling update with preserved sessions (§12.3); `git` seed with credentials from the pool's `secretMounts`; admission webhook (caps, same-namespace references, allow-lists); Helm chart; **the lease and `ForceDeleteAfter`** with refusal on node-local volumes (§12.4); `rotateOnTakeover` option | G5 | Failed agent Pods swept after the TTL, Running untouched; stop the kind node under a running agent Pod and record what `gc` does (U10); update `spec.image` → one supervisor at all times, lease released and taken at once, sessions adopted; **pause the node's container: the old agent kills `gc` after `renewDeadline`, the newcomer starts no earlier than `duration`, never two writers**; a `local-path` volume → `NodeLossSafe=False`, `Wait`; an API-server outage longer than `renewDeadline` stops the supervisors and they come back |
+| **2 — Sweep, update, lease, admission** | Dead-Pod sweep (§12.5); rolling update with preserved sessions (§12.3); `git` seed with credentials from the pool's `secretMounts`; admission webhook (caps, same-namespace references, allow-lists); Helm chart; **the lease and `ForceDeleteAfter`** with refusal on node-local volumes (§12.4); `rotateOnTakeover` option | G5 | Failed agent Pods swept after the TTL, Running untouched; stop the kind node under a running agent Pod and record what `gc` does (U10); update `spec.image` → one supervisor at all times, lease released and taken at once, sessions adopted; **pause the node's container: the old agent kills `gc` within `renewDeadline` + 1 s of its last sent renewal, the newcomer starts no earlier than `duration` after its first sight of the last record, never two writers; measure both gaps and read client-go's renewal loop to settle the `RetryPeriod + RenewDeadline` question**; a `local-path` volume → `NodeLossSafe=False`, `Wait`; an API-server outage longer than `renewDeadline` stops the supervisors and they come back |
 | **3 — Several cities per supervisor and per pool** | Placement (§9), `maxCitiesPerReplica` above 1, `autoscale`, `replicas > 1`, `sessionWeight`, per-city sweep counts | **G3** (▲), **G19**, G5; G20 optional | Two cities on one replica: stopping A leaves B's mayor Pod and agent Pods untouched, adoption does not cross; add a third city to a **running** replica without restarting the supervisor; a city with no room → `Pending: NoCapacity` → autoscale adds a replica → placed; two cities with a rig of the same prefix on one Dolt: refused or isolated |
 | **4 — Move, scale-down, remote mayor** | Move (§9.4), replica removal (§8.5), `versions.gc` and `VersionInSync`, **Path B transport** (TLS sidecar, write-auth, mayor context) if the stage-1 smoke demanded it | G11 in full (if B), **G24**, G22 optional | Move a city: sessions stop, directory copied, registered on the target, Dolt unchanged, mayor conversation kept; abort mid-move restores the source; lower `replicas` blocked then allowed; wrong key refused; the mayor's CLI mutation works through the context |
 | **5 — Dolt partitions and replication, backup, restore** | `servers > 1` and the migration of a city between servers; `replication: Standby` with operator-assisted promotion; snapshot schedules; `CityRestore` if needed | none known | Two servers: cities spread, one city migrated; a standby takes over after a manual promotion; snapshot → delete → restore; Dolt snapshot restore (U8) |
@@ -1747,8 +1761,8 @@ generation. `internal/runtime/k8s` uses `client-go` directly; controller-runtime
 sits on it and shares the types (`corev1`, `appsv1`), so Pod and StatefulSet
 builders could eventually be shared with `internal/runtime/k8s` if the maintainers
 want one module. **Three binaries and images** come out of the repository: the
-**operator**, the **pool agent** (also uses client-go's `leaderelection`, so the
-lease algorithm is the library's, not ours) and the **provisioner** (a Go program
+**operator**, the **pool agent** (uses client-go's Lease lock and acquisition rule; the
+renewal timer and the kill are its own, §12.4) and the **provisioner** (a Go program
 that talks the MySQL protocol to Dolt and writes Secrets; it carries the `dolt`
 client only if a statement needs it).
 
