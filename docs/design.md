@@ -759,7 +759,7 @@ All of this is read from the code at `a34ec5761`; nothing was run.
 | **And SIGTERM?** | With `GC_SUPERVISOR_PRESERVE_SESSIONS_ON_SIGNAL=1` every city is stopped one after another **keeping sessions and the bead provider** (`cmd/gc/cmd_supervisor.go:449-458,1898-1935`; `city_runtime.go:5376-5379`). It is one mode for the whole process. |
 | **A directory that disappears** | After **3 consecutive reconcile cycles** (about 30 s) the supervisor **unregisters a city whose directory is absent** (`staleCityDirAbsentThreshold = 3`, `cmd/gc/cmd_supervisor.go:1972,2232-2265`). A volume that is briefly unmounted loses the registration silently (G23). The pool agent re-registers from its desired list ([§10.4](#104-the-pool-agent)), which makes this self-healing but not free. |
 | **Ports** | One API port per supervisor (default 8372); a city's `[api] port` is ignored (`cmd/gc/cmd_supervisor.go:2469-2473`). Managed Dolt is per city, which the pool does not use (every city has an external endpoint). |
-| **Locks** | All are `flock(2)`, not pid files (`internal/platform/filelock/filelock_unix.go:13-31`). Supervisor lock: `<RuntimeDir>/supervisor.lock`, exclusive and non-blocking, one per supervisor (`cmd/gc/cmd_supervisor.go:233-256`), and **`RuntimeDir()` is `$XDG_RUNTIME_DIR/gc`, else `GC_HOME`** (`internal/supervisor/config.go:279-287`): on a Pod it is wherever the operator points it. City lock: `<city>/.gc/controller.lock`, exclusive, held for the city's whole life (`cmd/gc/controller.go:127-141`). **Their behaviour on a network filesystem, and what happens when a lock is lost, is not established (U2).** |
+| **Locks** | All are `flock(2)`, not pid files (`internal/platform/filelock/filelock_unix.go:13-31`). Supervisor lock: `<RuntimeDir>/supervisor.lock`, exclusive and non-blocking, one per supervisor (`cmd/gc/cmd_supervisor.go:233-256`), and **`RuntimeDir()` returns `GC_HOME` first whenever `GC_HOME` is set to anything other than `$HOME/.gc`, and only otherwise `$XDG_RUNTIME_DIR/gc`** (`UsesIsolatedGCHomeOverride`, `internal/supervisor/config.go:264-287`): setting `GC_HOME` to a volume puts the lock *and the control socket* on that volume, and `XDG_RUNTIME_DIR` is then ignored. City lock: `<city>/.gc/controller.lock`, exclusive, held for the city's whole life (`cmd/gc/controller.go:127-141`). **Their behaviour on a network filesystem, and what happens when a lock is lost, is not established (U2).** |
 | **Per-city k8s provider** | The provider is *constructed* once per city (`cmd/gc/runtime_registry.go:90-91`, `providers.go:1426-1437`) but reads namespace, image, context, CPU/memory, service account, prebaked and scheduling **from the supervisor's environment** (`internal/runtime/k8s/provider.go:120-171,223-241`). Two cities in one supervisor cannot target different namespaces or images (G20). `GC_SESSION` overrides every city's provider. |
 | **Several cities, one namespace** | Agent Pods are named after the session (`SanitizeName(session)`, `provider.go:283-288`; `pod.go:443`) with labels `app`, `gc-session`, `gc-agent` and **no city** (`pod.go:628-641`). A second `mayor` in the same namespace gets `ErrSessionExists` (`provider.go:287-296`). The contrib example avoids it with `session_template = "{{.City}}-{{.Agent}}"` (`contrib/k8s/example-city.toml:26`). **The listing is namespace-wide and says so** (`provider.go:1002-1011`), the adoption barrier adopts every listed session that has no bead (`cmd/gc/adoption_barrier.go:68-82`), and stop targets get no ownership filter (`cmd/gc/session_lifecycle_parallel.go:6351-6420`). **Inferred, and serious:** stopping or adopting in city A can touch city B's Pods. The archived backlog says the same in its own words: "Multiple cities sharing a namespace would conflict" (`engdocs/archive/backlogs/k8s-backlog.md:82-85`). |
 
@@ -808,19 +808,33 @@ owner ([§19](#19-open-questions-and-unverified-points), Q8).
 
 ### 8.3 The replica's volume
 
-One claim per ordinal, three `subPath`s of the same claim:
+One claim per ordinal, two `subPath`s of it, and two emptyDirs:
 
 | Mount | subPath | Content |
 |---|---|---|
 | `/cities` | `cities/` | `/cities/<cityName>` per city (the mount path fixes the directory base name, which is the city's default name) |
-| `/gc-home` (`GC_HOME`) | `gc-home/` | the registry `cities.toml`, `supervisor.toml`, `secrets.env` |
+| `/gc-user/.gc` (= `$HOME/.gc`, the default `GC_HOME`) | `gc-home/` | the registry `cities.toml`, `supervisor.toml`, `secrets.env` |
+| `/gc-user` (`HOME`) | *emptyDir* | the rest of the supervisor user's home (nothing in it is kept) |
 | `/run/gc` (`XDG_RUNTIME_DIR`) | *emptyDir* | the supervisor lock and its control socket |
 
-Putting `XDG_RUNTIME_DIR` on an emptyDir is deliberate: a Unix socket belongs on
-a local filesystem, and **the supervisor lock then lives in the Pod, so it
-excludes nothing across Pods**. The cross-Pod exclusion is the lease; the
-per-city `.gc/controller.lock` is on the volume and protects each city's
-directory wherever `flock` works.
+**`GC_HOME` is deliberately not set.** `RuntimeDir()` ignores `XDG_RUNTIME_DIR` as soon
+as `GC_HOME` differs from `$HOME/.gc` (`internal/supervisor/config.go:264-287`), so
+`GC_HOME=/some/volume` would put the supervisor lock and its Unix socket on the
+volume. The operator instead **sets `HOME=/gc-user`** (an emptyDir) and mounts the
+volume's `gc-home/` at `/gc-user/.gc`, which *is* the default home, so
+`UsesIsolatedGCHomeOverride()` is false and `XDG_RUNTIME_DIR=/run/gc` applies.
+The registry (`RegistryPath()` is `DefaultHome()/cities.toml`) stays on the volume;
+the lock and socket stay on an emptyDir. Why: a Unix socket belongs on a local
+filesystem, and **the supervisor lock then lives in the Pod, so it excludes
+nothing across Pods**. The cross-Pod exclusion is the lease; the per-city
+`.gc/controller.lock` is on the volume and protects each city's directory wherever
+`flock` works (U2). (`supervisorSocketPathCandidates` also lists the socket path
+under the default home as a second candidate, `cmd/gc/cmd_supervisor.go:289-299`;
+it is the volume path and stays unused.) If `HOME` cannot be changed for an image,
+the fallback is the other way round: `GC_HOME` on the volume, and lock and socket
+**on the volume** too, which makes the supervisor lock a second cross-Pod
+exclusion *if* `flock` works there, and puts a socket on a possibly network
+filesystem; that is then part of U2.
 
 ### 8.4 Capacity
 
@@ -955,7 +969,7 @@ Per Pod:
 |---|---|
 | init container `install` | Copies the `pool-agent` binary from the operator's agent image into an emptyDir (`/opt/gascity`), so the owner's `gc` image needs no rebuild |
 | container `gc` | `tini` as PID 1 (it reaps the `bd`/`dolt`/`git` children that reparent to `gc`; rationale in `Dockerfile.controller:52-61`) → **`pool-agent run -- gc supervisor run`**. The agent is the supervisor's parent: it takes the lease first, starts `gc`, renews, and **kills `gc` if the lease is lost** ([§12.4](#124-node-loss-and-the-lease)); if `gc` exits, the agent exits and the kubelet restarts the container (this replaces the 10 s shell wrapper of P10) |
-| volumes | the ordinal's claim (§8.3), the `-cities` ConfigMap, the per-replica `-dolt` Secret, the pool's `secretMounts`, an emptyDir for `/run/gc` |
+| volumes | the ordinal's claim (§8.3), the `-cities` ConfigMap, the per-replica `-dolt` Secret, the pool's `secretMounts`, emptyDirs for `/gc-user` and `/run/gc` |
 | probes | §10.2 |
 
 `gc supervisor run`, **not** `gc start --foreground`: the latter is the legacy
@@ -965,8 +979,9 @@ Environment set by the operator:
 
 | Variable | Value | Why |
 |---|---|---|
-| `GC_HOME` | `/gc-home` (volume) | registry, `supervisor.toml`, `secrets.env` (`internal/supervisor/config.go`, `cmd_supervisor_lifecycle.go:1923`) |
-| `XDG_RUNTIME_DIR` | `/run/gc` (emptyDir) | the supervisor lock and control socket stay local ([§8.3](#83-the-replicas-volume)) |
+| `HOME` | `/gc-user` (emptyDir), with the volume's `gc-home/` mounted at `/gc-user/.gc` | the default `GC_HOME` is `$HOME/.gc` (registry, `supervisor.toml`, `secrets.env`: `internal/supervisor/config.go:216-253`, `cmd_supervisor_lifecycle.go:1923`) |
+| `GC_HOME` | **not set** | setting it to a volume moves the supervisor lock and socket onto that volume and makes `XDG_RUNTIME_DIR` void (`config.go:264-287`, [§8.3](#83-the-replicas-volume)) |
+| `XDG_RUNTIME_DIR` | `/run/gc` (emptyDir) | the supervisor lock and control socket stay local |
 | `GC_SUPERVISOR_PRESERVE_SESSIONS_ON_SIGNAL` | `1` | SIGTERM stops the supervisor and keeps sessions and the bead provider (`cmd_supervisor.go:325,449-458`); the next supervisor adopts them |
 | `GC_K8S_NAMESPACE`, `GC_K8S_IMAGE`, `GC_K8S_SERVICE_ACCOUNT`, `GC_K8S_PREBAKED`, `GC_K8S_{CPU,MEM}_{REQUEST,LIMIT}`, `GC_K8S_PRIORITY_CLASS_NAME`, `GC_K8S_NODE_SELECTOR`, `GC_K8S_TOLERATIONS`, `GC_K8S_AFFINITY`, `GC_K8S_RUN_AS_*`, `GC_K8S_FS_GROUP` | from `spec.agentDefaults` | provider settings (`provider.go:62-65,90-161,223-241`; `config.go:2026-2065`). The environment overrides TOML, so the pool is authoritative for where and how agent and mayor Pods run |
 | `GC_SUPERVISOR_BOOT_CONCURRENCY` | pass-through only if the owner sets it | default 2 (`supervisor_boot_schedule.go:23-39`) |
@@ -1116,8 +1131,8 @@ Secret, the `gc` CLI); the operator never enters the Pod. Its duties:
 7. **Wake and note** — [§11.4](#114-waking-the-mayor-and-the-resume-note).
 8. **Report** — [§10.5](#105-control-path).
 9. **Never:** create or stop agent Pods, call the supervisor's API from outside
-   the Pod, write anywhere but `/cities`, `/gc-home` (through `gc`), its own
-   state under `/gc-home/pool-agent`, and the two files above.
+   the Pod, write anywhere but `/cities`, the registry under `$HOME/.gc` (through
+   `gc`), its own state under `$HOME/.gc/pool-agent`, and the two files above.
 
 ### 10.5 Control path
 
@@ -1301,7 +1316,7 @@ mayor.
 3. The **note** (`resumeNote`) is delivered by `gc session submit` on the loopback,
    **once per supervisor start**. The CLI error of P7 is fixed on `main`; the
    agent treats "delivered, busy state not observed" as delivered. It keeps a
-   marker under `/gc-home/pool-agent/` with the supervisor's start time, so a
+   marker under `$HOME/.gc/pool-agent/` with the supervisor's start time, so a
    crash of the *agent* between delivery and marker can deliver twice
    (at-least-once, stated to the mayor's author in the default note).
 4. It reports `mayor.state` and `noteDeliveredAt`; the operator copies them to
@@ -1531,7 +1546,7 @@ deletion is refused while a `City` references it, and keeps its claims by defaul
 | Path | Content | Survives | Notes |
 |---|---|---|---|
 | `/cities/<cityName>` | `city.toml`, `pack.toml`, `.gc/` (runtime, cache, services), prompts, formulas, orders, hooks — `internal/citylayout/layout.go:13-32`, `runtime.go:14-20` | the replica's claim | mutable by the mayor and agents |
-| `/gc-home` (`GC_HOME`) | the registry, `supervisor.toml`, `secrets.env` | the replica's claim | `secrets.env` is credential material: never copied into any `status`, log or backup that leaves the namespace |
+| `$HOME/.gc` (`/gc-user/.gc`) | the registry, `supervisor.toml`, `secrets.env` | the replica's claim | `secrets.env` is credential material: never copied into any `status`, log or backup that leaves the namespace |
 | mayor home | the mayor's `~/.claude` and workspace, **including its conversation** | `<city>-mayor-home` | what makes "resume" possible; lost if it is an emptyDir (today, [§11.2](#112-what-the-provider-does-today)) |
 | Dolt data | beads, one database per city, and Dolt's privilege file | the Dolt server's claim | `External`: not ours |
 | Credentials | per-replica Secret, and `.beads/.env` in each city | Secret; the file is regenerated | the files are in the city directory: **a snapshot of the replica's claim contains passwords** |
