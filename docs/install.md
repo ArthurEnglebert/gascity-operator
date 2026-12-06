@@ -12,7 +12,9 @@ author. [`hack/e2e.sh`](../hack/e2e.sh) is the scenario that replays it; run it 
 - `kubectl`, and the right to install CRDs and a ClusterRole.
 - A storage class that gives ReadWriteOnce volumes (two: one for Dolt, one for the city).
 - A **city image**: any image that holds `gc`, `bd`, `dolt` (2.6.0 or newer for `gc` `main`), `git` (2.31 or
-  newer if you pass the forge credentials by variables) and `tmux`, **and the program of your model provider**
+  newer if you pass the forge credentials by variables), `tmux`, and the small tools `gc` refuses to start
+  without (`jq`, `lsof`, `pgrep`, `flock`: a city whose image misses one stays in `Seeding`, and the Pod's log
+  names it), **and the program of your model provider**
   (the `copilot` command for the `copilot` provider, for example): the city opens without it but its mayor and
   agents then fail to start. [`images/city/Dockerfile`](../images/city/Dockerfile) is a reference, and installs
   such a program with `npm` when you give it `HARNESS_NPM_PACKAGE` (section 2). **The image's user must be
