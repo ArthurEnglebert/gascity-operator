@@ -14,7 +14,8 @@ import (
 // reads three routes, none of which touches the city's store:
 //
 //	GET /health                         the supervisor answers, and its version
-//	GET /v0/cities                      the cities the supervisor manages
+//	GET /v0/cities                      the cities the supervisor manages, with
+//	                                    the error of a city that does not load
 //	GET /v0/city/<name>/health          404 until the city is open, then 200
 type gcAPI struct {
 	base   string
@@ -29,6 +30,11 @@ func newGCAPI(addr string) *gcAPI {
 type cityInfo struct {
 	Name    string `json:"name"`
 	Running bool   `json:"running"`
+	// Error is why the city does not load (a configuration gc refuses, for
+	// instance a provider the city.toml does not declare). gc keeps it for as
+	// long as it has not managed to start the city. It is free text from gc:
+	// the agent bounds it before it publishes any of it.
+	Error string `json:"error,omitempty"`
 }
 
 func (g *gcAPI) get(ctx context.Context, path string) (int, []byte, error) {

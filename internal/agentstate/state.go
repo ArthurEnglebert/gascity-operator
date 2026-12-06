@@ -3,7 +3,10 @@
 //
 // The document carries names, booleans, counters, a version and one message
 // that the agent composed itself. It never carries the output of a command (a
-// git error can quote a URL with a token) or the body of a gc response.
+// git error can quote a URL with a token) or the body of a gc response. The one
+// outside text in the message is the reason gc gives for a city it cannot open
+// (the "error" of that city on /v0/cities): the agent puts it on one line,
+// removes the credentials of any URL and cuts it to a few hundred characters.
 package agentstate
 
 import "time"
@@ -36,7 +39,8 @@ type State struct {
 	SupervisorRestarts int32 `json:"supervisorRestarts"`
 	// CityOpen is true when the city's route answers 200.
 	CityOpen bool `json:"cityOpen"`
-	// LastError is the last error, in words the agent composed.
+	// LastError is the last error, in words the agent composed (and, for a city
+	// that does not open, a bounded excerpt of the reason gc gives).
 	LastError string `json:"lastError,omitempty"`
 	// UpdatedAt is when the agent last refreshed the document.
 	UpdatedAt time.Time `json:"updatedAt"`

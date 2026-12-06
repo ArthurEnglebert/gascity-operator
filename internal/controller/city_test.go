@@ -590,6 +590,184 @@ func TestStatusFollowsAgent(t *testing.T) {
 	}
 }
 
+// A city that does not open says why on the City itself: in status.lastError
+// and in the message of Ready, which `kubectl describe` shows.
+func TestReadyMessageCarriesWhyTheCityDoesNotOpen(t *testing.T) {
+	ns := newNamespace(t)
+	withDolt(t, ns)
+	e := newCityEnv()
+	createCity(t, gitCity(ns, "example-city"))
+
+	why := `the city does not open: provider catalog is missing referenced providers: - agent "worker": provider "copilot": add [providers.copilot] base = "builtin:copilot"`
+	e.reader.set(&agentstate.State{Phase: agentstate.PhaseStarting, Seeded: true, SupervisorRunning: true, Registered: true, LastError: why}, nil)
+	e.reconcile(t, ns, "example-city")
+	got := getCity(t, ns, "example-city")
+	ready := cond(got, ConditionReady)
+	if got.Status.LastError != why {
+		t.Fatalf("lastError = %q", got.Status.LastError)
+	}
+	if ready.Status != metav1.ConditionFalse || ready.Reason != ReasonCityNotOpen || !strings.Contains(ready.Message, why) {
+		t.Fatalf("Ready = %+v, want the cause in its message", ready)
+	}
+
+	// The city opens and the agent drops the error: nothing stale is left.
+	e.reader.set(&agentstate.State{Phase: agentstate.PhaseOpen, Seeded: true, SupervisorRunning: true, Registered: true, CityOpen: true}, nil)
+	e.reconcile(t, ns, "example-city")
+	got = getCity(t, ns, "example-city")
+	ready = cond(got, ConditionReady)
+	if got.Status.LastError != "" || ready.Status != metav1.ConditionTrue || strings.Contains(ready.Message, "does not open") {
+		t.Fatalf("stale error kept: lastError %q, Ready %+v", got.Status.LastError, ready)
+	}
+}
+
+func TestNotOpenMessage(t *testing.T) {
+	if got := notOpenMessage(""); got != "The city is not open yet." {
+		t.Fatalf("no error: %q", got)
+	}
+	if got := notOpenMessage("seed failed: git clone exited with code 128"); got != "The city is not open yet: seed failed: git clone exited with code 128" {
+		t.Fatalf("with an error: %q", got)
+	}
+	// The agent bounds its message, and the operator does not rely on it.
+	long := strings.Repeat("é", 5000)
+	if got := notOpenMessage(long); len([]rune(got)) > maxConditionDetail+len("The city is not open yet: ") || !strings.HasSuffix(got, "…") {
+		t.Fatalf("unbounded: %d characters", len([]rune(got)))
+	}
+}
+
+// --- image pull secrets of the sessions ---------------------------------------
+
+func refs(names ...string) []corev1.LocalObjectReference {
+	var out []corev1.LocalObjectReference
+	for _, n := range names {
+		out = append(out, corev1.LocalObjectReference{Name: n})
+	}
+	return out
+}
+
+func refNames(r []corev1.LocalObjectReference) []string {
+	out := []string{}
+	for _, x := range r {
+		out = append(out, x.Name)
+	}
+	return out
+}
+
+func TestSessionPullSecretsDefaultToTheSupervisors(t *testing.T) {
+	c := gitCity("ns", "example-city")
+	c.Spec.Supervisor.ImagePullSecrets = refs("registry-a", "", "registry-a", "registry-b")
+	if got := refNames(sessionPullSecrets(c)); !reflect.DeepEqual(got, []string{"registry-a", "registry-b"}) {
+		t.Fatalf("default = %v, want the supervisor's, deduplicated and without empty names", got)
+	}
+	c.Spec.Sessions.K8s.ImagePullSecrets = refs("agents-only")
+	if got := refNames(sessionPullSecrets(c)); !reflect.DeepEqual(got, []string{"agents-only"}) {
+		t.Fatalf("explicit = %v, want only the sessions' own", got)
+	}
+	c.Spec.Sessions.K8s.ImagePullSecrets = nil
+	c.Spec.Supervisor.ImagePullSecrets = nil
+	if got := sessionPullSecrets(c); len(got) != 0 {
+		t.Fatalf("nothing to pull with = %v", got)
+	}
+}
+
+func TestMergePullSecrets(t *testing.T) {
+	cases := []struct {
+		name    string
+		current []string
+		ann     string
+		want    []string
+		out     []string
+		outAnn  string
+	}{
+		{"adds what is wanted", nil, "", []string{"a", "b"}, []string{"a", "b"}, "a,b"},
+		{"keeps a hand-made entry in its place", []string{"mine"}, "", []string{"a"}, []string{"mine", "a"}, "a"},
+		{"removes what it added and no longer wants", []string{"mine", "a", "b"}, "a,b", []string{"b"}, []string{"mine", "b"}, "b"},
+		{"removes all of its own and leaves the rest", []string{"mine", "a"}, "a", nil, []string{"mine"}, ""},
+		{"never takes over a name that was there by hand", []string{"a"}, "", []string{"a"}, []string{"a"}, ""},
+		{"a hand-made entry the operator does not want any more stays", []string{"a"}, "", nil, []string{"a"}, ""},
+		{"puts back one that was removed by hand", []string{"mine"}, "a", []string{"a"}, []string{"mine", "a"}, "a"},
+		{"is stable", []string{"mine", "a"}, "a", []string{"a"}, []string{"mine", "a"}, "a"},
+		{"drops a duplicate", []string{"a", "a"}, "a", []string{"a"}, []string{"a"}, "a"},
+	}
+	for _, c := range cases {
+		got, ann := mergePullSecrets(refs(c.current...), c.ann, refs(c.want...))
+		if !reflect.DeepEqual(refNames(got), c.out) || ann != c.outAnn {
+			t.Errorf("%s: got %v %q, want %v %q", c.name, refNames(got), ann, c.out, c.outAnn)
+		}
+	}
+}
+
+func getSA(t *testing.T, ns, name string) *corev1.ServiceAccount {
+	t.Helper()
+	sa := &corev1.ServiceAccount{}
+	if err := k8s.Get(context.Background(), key(ns, name), sa); err != nil {
+		t.Fatal(err)
+	}
+	return sa
+}
+
+func TestAgentServiceAccountCarriesThePullSecrets(t *testing.T) {
+	ns := newNamespace(t)
+	withDolt(t, ns)
+	e := newCityEnv()
+	c := gitCity(ns, "example-city")
+	c.Spec.Supervisor.ImagePullSecrets = refs("registry")
+	c.Spec.Sessions.K8s.ImagePullSecrets = refs("agents")
+	createCity(t, c)
+	e.reconcile(t, ns, "example-city")
+
+	if got := refNames(getSA(t, ns, "example-city-agent").ImagePullSecrets); !reflect.DeepEqual(got, []string{"agents"}) {
+		t.Fatalf("agent account pulls with %v", got)
+	}
+	// The supervisor's account has none: its Pod names its own.
+	if got := getSA(t, ns, "example-city-supervisor").ImagePullSecrets; len(got) != 0 {
+		t.Fatalf("supervisor account pulls with %v", got)
+	}
+
+	// Somebody adds a secret to the account by hand: it survives the next passes.
+	sa := getSA(t, ns, "example-city-agent")
+	sa.ImagePullSecrets = append(sa.ImagePullSecrets, corev1.LocalObjectReference{Name: "by-hand"})
+	if err := k8s.Update(context.Background(), sa); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t, ns, "example-city")
+	if got := refNames(getSA(t, ns, "example-city-agent").ImagePullSecrets); !reflect.DeepEqual(got, []string{"agents", "by-hand"}) {
+		t.Fatalf("after a hand-made addition: %v", got)
+	}
+
+	// The spec changes: only what the operator added is replaced.
+	got := getCity(t, ns, "example-city")
+	got.Spec.Sessions.K8s.ImagePullSecrets = refs("other")
+	if err := k8s.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t, ns, "example-city")
+	sa = getSA(t, ns, "example-city-agent")
+	if names := refNames(sa.ImagePullSecrets); !reflect.DeepEqual(names, []string{"by-hand", "other"}) {
+		t.Fatalf("after a change of the list: %v", names)
+	}
+	if sa.Annotations[AnnotationPullSecrets] != "other" {
+		t.Fatalf("annotation = %q", sa.Annotations[AnnotationPullSecrets])
+	}
+
+	// The field is emptied: the supervisor's secrets are the default.
+	got = getCity(t, ns, "example-city")
+	got.Spec.Sessions.K8s.ImagePullSecrets = nil
+	if err := k8s.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t, ns, "example-city")
+	if names := refNames(getSA(t, ns, "example-city-agent").ImagePullSecrets); !reflect.DeepEqual(names, []string{"by-hand", "registry"}) {
+		t.Fatalf("after falling back to the supervisor's: %v", names)
+	}
+
+	// An unchanged spec writes nothing.
+	before := getSA(t, ns, "example-city-agent")
+	e.reconcile(t, ns, "example-city")
+	if after := getSA(t, ns, "example-city-agent"); after.ResourceVersion != before.ResourceVersion {
+		t.Fatal("the account was written again with nothing to change")
+	}
+}
+
 func TestCityReplicasAreLeftAlone(t *testing.T) {
 	ns := newNamespace(t)
 	withDolt(t, ns)

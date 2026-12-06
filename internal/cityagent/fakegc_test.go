@@ -34,6 +34,9 @@ import (
 //	FAKE_GC_EXIT_MS     exit with code 3 after this long ...
 //	FAKE_GC_EXIT_RUNS   ... during the first N runs only
 //	FAKE_GC_IGNORE_TERM ignore SIGTERM
+//	FAKE_GC_CITY_ERROR  the city fails to load: /v0/cities carries this text in
+//	                    the "error" field of the city and its route stays 404,
+//	                    until the test creates "healed" in FAKE_GC_DIR
 func TestMain(m *testing.M) {
 	if os.Getenv("FAKE_GC") == "1" {
 		os.Exit(fakeMain(os.Args[1:]))
@@ -197,6 +200,13 @@ func fakeSupervisor(dir string) int {
 		}
 		return st.ModTime(), true
 	}
+	// loadError is what gc keeps for a city whose configuration does not load.
+	loadError := func() string {
+		if _, err := os.Stat(filepath.Join(dir, "healed")); err == nil {
+			return ""
+		}
+		return os.Getenv("FAKE_GC_CITY_ERROR")
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		if f, err := os.OpenFile(filepath.Join(dir, "health-hits"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); err == nil {
@@ -208,13 +218,18 @@ func fakeSupervisor(dir string) int {
 	mux.HandleFunc("GET /v0/cities", func(w http.ResponseWriter, r *http.Request) {
 		items := []map[string]any{}
 		if _, ok := registeredAt(); ok {
-			items = append(items, map[string]any{"name": city, "running": true})
+			item := map[string]any{"name": city, "running": true}
+			if msg := loadError(); msg != "" {
+				item["running"] = false
+				item["error"] = msg
+			}
+			items = append(items, item)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": items, "total": len(items)})
 	})
 	mux.HandleFunc("GET /v0/city/{name}/health", func(w http.ResponseWriter, r *http.Request) {
 		at, ok := registeredAt()
-		if !ok || r.PathValue("name") != city || time.Since(at) < time.Duration(envInt("FAKE_GC_OPEN_MS"))*time.Millisecond {
+		if !ok || r.PathValue("name") != city || loadError() != "" || time.Since(at) < time.Duration(envInt("FAKE_GC_OPEN_MS"))*time.Millisecond {
 			http.Error(w, `{"title":"Not Found"}`, http.StatusNotFound)
 			return
 		}

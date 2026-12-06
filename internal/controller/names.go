@@ -21,6 +21,11 @@ const (
 	// AnnotationSpecHash holds the hash of the pod template the operator
 	// wants. It keeps an unchanged template from being written again.
 	AnnotationSpecHash = "gascity.com/spec-hash"
+
+	// AnnotationPullSecrets lists, on the ServiceAccount of the sessions, the
+	// imagePullSecrets the operator itself added (comma separated). It is what
+	// tells them apart from the ones somebody added by hand.
+	AnnotationPullSecrets = "gascity.com/managed-image-pull-secrets"
 )
 
 // Ports and fixed names.

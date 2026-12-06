@@ -144,6 +144,71 @@ func sessionEnv(c *gascityv1alpha1.City) []corev1.EnvVar {
 	return env
 }
 
+// sessionPullSecrets are the image pull secrets wanted on the ServiceAccount
+// of the sessions: spec.sessions.k8s.imagePullSecrets, or the supervisor's when
+// that is empty. Names are deduplicated and empty ones dropped.
+func sessionPullSecrets(c *gascityv1alpha1.City) []corev1.LocalObjectReference {
+	src := c.Spec.Sessions.K8s.ImagePullSecrets
+	if len(src) == 0 {
+		src = c.Spec.Supervisor.ImagePullSecrets
+	}
+	var out []corev1.LocalObjectReference
+	seen := map[string]bool{}
+	for _, r := range src {
+		if r.Name == "" || seen[r.Name] {
+			continue
+		}
+		seen[r.Name] = true
+		out = append(out, r)
+	}
+	return out
+}
+
+// mergePullSecrets computes the imagePullSecrets of the sessions'
+// ServiceAccount from what it holds now, the names the operator added last time
+// (the annotation) and what is wanted. A secret that is not in the annotation
+// belongs to somebody else and stays, in its place; one the operator added and
+// no longer wants goes; a wanted one that is missing is appended. It returns
+// the new list and the new annotation value: only the names the operator added
+// itself, so that a name which was already there by hand is never taken over.
+func mergePullSecrets(current []corev1.LocalObjectReference, annotation string, want []corev1.LocalObjectReference) ([]corev1.LocalObjectReference, string) {
+	ours := map[string]bool{}
+	for _, n := range strings.Split(annotation, ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			ours[n] = true
+		}
+	}
+	wanted := map[string]bool{}
+	for _, r := range want {
+		wanted[r.Name] = true
+	}
+	var out []corev1.LocalObjectReference
+	present := map[string]bool{}
+	var added []string
+	for _, r := range current {
+		if ours[r.Name] && !wanted[r.Name] {
+			continue // the operator added it, and it is no longer wanted
+		}
+		if present[r.Name] {
+			continue
+		}
+		present[r.Name] = true
+		out = append(out, r)
+		if ours[r.Name] {
+			added = append(added, r.Name) // still ours
+		}
+	}
+	for _, r := range want {
+		if !present[r.Name] {
+			present[r.Name] = true
+			out = append(out, r)
+			added = append(added, r.Name)
+		}
+	}
+	sort.Strings(added)
+	return out, strings.Join(added, ",")
+}
+
 // agentArgs are the flags of `city-agent run`.
 func agentArgs(c *gascityv1alpha1.City, dolt DoltTarget, grace int64) []string {
 	name := EffectiveCityName(c)

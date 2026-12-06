@@ -173,6 +173,19 @@ func (r *CityReconciler) applyObjects(ctx context.Context, city *gascityv1alpha1
 			if isAgent {
 				// Pods of sessions run as this account and need no API token.
 				sa.AutomountServiceAccountToken = ptr.To(false)
+				// gc sets no imagePullSecrets on the Pods it creates, so they
+				// come from this account. The merge leaves what somebody else
+				// added to it.
+				merged, owned := mergePullSecrets(sa.ImagePullSecrets, sa.Annotations[AnnotationPullSecrets], sessionPullSecrets(city))
+				sa.ImagePullSecrets = merged
+				if owned == "" {
+					delete(sa.Annotations, AnnotationPullSecrets)
+				} else {
+					if sa.Annotations == nil {
+						sa.Annotations = map[string]string{}
+					}
+					sa.Annotations[AnnotationPullSecrets] = owned
+				}
 			}
 		}); err != nil {
 			return err
@@ -243,7 +256,7 @@ func (r *CityReconciler) fillStatus(city *gascityv1alpha1.City, sts *appsv1.Stat
 	if st.CityOpen {
 		setCondition(conds, gen, ConditionReady, metav1.ConditionTrue, ReasonCityOpen, "The city answers.")
 	} else {
-		setCondition(conds, gen, ConditionReady, metav1.ConditionFalse, ReasonCityNotOpen, "The city is not open yet.")
+		setCondition(conds, gen, ConditionReady, metav1.ConditionFalse, ReasonCityNotOpen, notOpenMessage(st.LastError))
 	}
 }
 

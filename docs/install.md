@@ -1,8 +1,10 @@
 # Installing and using the operator (stage 1)
 
-This guide was written without a cluster and without docker: every command below follows from the code and the
-manifests of this repository, and none has been run against a real cluster. [`hack/e2e.sh`](../hack/e2e.sh) is
-the scenario that does it; run it first on a cluster you can break.
+This guide was first written from the code and the manifests of this repository, without a cluster and without
+docker. Stage 1 has since been played once on a real k3s cluster (an operator, a `DoltCluster` and a `City` that
+opened in about two minutes, the Pod deleted, `gc` killed, Dolt stopped, a second `City` refused); what that trial
+taught is folded in below, and what it did not cover still says so. Neither Dockerfile has been built by its
+author. [`hack/e2e.sh`](../hack/e2e.sh) is the scenario that replays it; run it first on a cluster you can break.
 
 ## 1. What you need
 
@@ -11,27 +13,42 @@ the scenario that does it; run it first on a cluster you can break.
 - A storage class that gives ReadWriteOnce volumes (two: one for Dolt, one for the city).
 - A **city image**: any image that holds `gc`, `bd`, `dolt` (2.6.0 or newer for `gc` `main`), `git` (2.31 or
   newer if you pass the forge credentials by variables) and `tmux`, **and the program of your model provider**
-  (the `copilot` command for the `copilot` provider, for example): the reference image does not carry it, and
-  the city opens without it but its mayor and agents then fail to start. [`images/city/Dockerfile`](../images/city/Dockerfile)
-  is a reference.
+  (the `copilot` command for the `copilot` provider, for example): the city opens without it but its mayor and
+  agents then fail to start. [`images/city/Dockerfile`](../images/city/Dockerfile) is a reference, and installs
+  such a program with `npm` when you give it `HARNESS_NPM_PACKAGE` (section 2). **The image's user must be
+  numeric** (`USER 10001:10001`, not `USER name`): see section 2.
 - A **city directory in a git repository** reachable over https (plain http is refused): a `city.toml` at the root, or in a directory
   that you give as `path`.
 
 ## 2. Build the images
-
-Neither Dockerfile has been built by its author (no docker where they were written).
 
 ```sh
 # The operator image. It carries two binaries: the manager, and the city agent that an init container
 # copies into every city Pod.
 docker build -t registry.example.com/gascity-operator:0.1.0 .
 
-# The reference city image. GC_REF is a tag or a branch of gc: see section 9 for what each can do.
+# The reference city image. GC_REF is a tag or a branch of gc: see "What stage 1 asks of gc" for what each can do.
 docker build -f images/city/Dockerfile --build-arg GC_REF=v1.5.1 -t registry.example.com/gascity-city:1.5.1 .
+
+# The same, with the command line of a coding agent installed by npm. The package and its version are yours:
+#   --build-arg HARNESS_NPM_PACKAGE=@github/copilot@<version>
+#   --build-arg HARNESS_NPM_PACKAGE=opencode-ai@<version>
+# Empty by default, and then the image has neither node nor npm. When set, Ubuntu's own nodejs and npm are
+# installed for it; a program that needs a newer node needs an image of your own.
 ```
+
+Neither form has been built by its author.
 
 The static binaries (`CGO_ENABLED=0`) run on the operator's distroless image and in any city image, whatever its
 libc. The base images are pinned by tag: pin them by digest for a release.
+
+**The image's user is a number.** The reference image ends with `USER 10001:10001`, and that is on purpose. The
+Pod runs with `runAsNonRoot: true`, and the kubelet can only check that a user is not root when it is a number:
+with `USER gascity` (a name) the container is refused, with `container has runAsNonRoot and image has non-numeric
+user`. The operator's default Pod security context (`supervisor.podSecurityContext`) uses 10001 as user, group and
+`fsGroup`, which is the reference image's. An image with another number needs a `podSecurityContext` that says it
+(for instance 1000 for all three), and so do the sessions' Pods: see `[session.k8s] run_as_user`, `run_as_group`
+and `fs_group` in the city's `city.toml`.
 
 **Your own city image.** The agent is copied into the Pod; the image only needs the programs above, and a
 `/etc/passwd` entry for the user the Pod runs as (10001 by default) **whose home directory is `/gc/home`**. `gc`
@@ -60,6 +77,14 @@ unless it held `pods/exec` itself). The operator's client does not cache Secrets
 A city Pod starts with an init container that runs **the operator's image** (it copies the city agent out of
 it). If that image is in a private registry, the namespace of every city needs a pull Secret, listed in the
 City's `supervisor.imagePullSecrets`: the init container uses the same list as the supervisor.
+
+The Pods that `gc` creates for sessions are a different case: `gc` sets no `imagePullSecrets` on them. The operator
+therefore puts them on the ServiceAccount those Pods run as (`<city>-agent`), from
+`sessions.k8s.imagePullSecrets`, and Kubernetes adds them to each Pod. When that field is empty, the supervisor's
+`imagePullSecrets` are used (the session image defaults to the supervisor's, hence the same registry). The
+operator keeps what somebody added to that account by hand: it records the names it added itself in the annotation
+`gascity.com/managed-image-pull-secrets` and removes only those when they leave the list; a name that was already
+on the account is never taken over. The Secrets themselves are yours, in the city's namespace.
 
 ## 4. A Dolt and a city
 
@@ -104,7 +129,7 @@ spec:
 | `supervisor.podSecurityContext` | replaces the default (user and group 10001, fsGroup 10001, RuntimeDefault seccomp) |
 | `supervisor.terminationGracePeriodSeconds` | default 60; the agent gives `gc` 10 s less to stop before it kills it |
 | `supervisor.identity` | `name` and `email` for git and Dolt commits (default `Gas City`, `gascity@localhost`) |
-| `sessions.provider` | `Hybrid` (default) or `K8s`; `remoteMatch`; `k8s.image`, `resources`, `prebaked`, `priorityClassName` |
+| `sessions.provider` | `Hybrid` (default) or `K8s`; `remoteMatch`; `k8s.image`, `resources`, `prebaked`, `priorityClassName`, `imagePullSecrets` (see section 3; default the supervisor's) |
 
 `source` and `cityName` cannot change after creation: the directory is seeded once.
 
@@ -134,6 +159,22 @@ By reference, never by value.
 - **To the Pods of sessions** (`K8s` provider): in the city's own `city.toml`, `[session.k8s] secret_env` and
   `secret_mounts`. That is configuration the operator does not write. These keys exist in `gc` `main` only.
 
+**Rotating a secret changes nothing in a running Pod.** An environment variable that comes from a Secret is read
+when the container starts. Change the Secret, then delete the Pod (`kubectl delete pod example-city-0`): the city
+comes back on the same volume, without a new seed, with the new value. (The trial covered the supervisor's Pod. A
+session Pod that `gc` created keeps the references it was created with; renewing one was not tried.)
+
+**Copilot's token.** The `copilot` program reads `COPILOT_GITHUB_TOKEN`, then `GH_TOKEN`, then `GITHUB_TOKEN`, and
+uses the first one set. Always set the first. Never put a token that is not GitHub's in either of the other two:
+since they are read in that order, `copilot` would use it as soon as the first is missing, and be refused. A
+classic personal access token is refused; use a fine-grained token with the permission "Copilot Requests".
+
+> **Known limit.** When `gc` creates a session Pod, it copies into the Pod's definition, **as a literal value**,
+> the resolved key of an `[upstreams.x] api_key = "$VAR"` of the `city.toml` (in addition to the reference to the
+> Secret, when there is one). Whoever can read Pods in the namespace therefore reads the key. There is no
+> workaround known today, and none is suggested here: that is `gc`'s behavior, not the operator's, which never
+> sees the key.
+
 Names the operator owns cannot be set in `supervisor.env`: `HOME`, `GC_HOME`, `XDG_RUNTIME_DIR`,
 `GC_SUPERVISOR_PRESERVE_SESSIONS_ON_SIGNAL`, `GC_HYBRID_REMOTE_MATCH`, and anything that starts with `GC_K8S_`,
 `GC_SESSION` or `GC_DOLT_` (the last would override the city's own configuration, which says where its database
@@ -159,7 +200,11 @@ kubectl -n example logs example-city-0 -c gc
   restarted because of it**.
 - **`status.lastError`**: a sentence the agent composed ("seed failed: git clone exited with code 128"). The
   command's own output, which may quote a URL, is in the container's log, with the user and password of URLs
-  removed.
+  removed. There is one exception: when `gc` lists the city but cannot open it (a configuration it refuses, a
+  provider that the `city.toml` does not declare), the agent publishes the reason `gc` gives, as one line of at
+  most 400 characters, without the credentials of URLs, after `the city does not open:`. The same text ends the
+  message of the `Ready` condition (reason `CityNotOpen`), which `kubectl describe city` shows, and it goes as
+  soon as the city opens. The full text is in the container's log.
 - The Pod has three routes on port 8080: `/healthz` (liveness: 200 unless a live `gc` has not answered `/health`
   for 60 s; **it never looks at the database and stays 200 during the seed**; the kubelet restarts the container
   after 3 minutes of failure), `/readyz` (readiness) and `/state` (what the operator reads).
@@ -173,6 +218,7 @@ kubectl -n example logs example-city-0 -c gc
   city's Pod is left alone; the operator does not scale it back.
 - **Change the image** of a `City` (or any field that reaches the Pod template): the StatefulSet's Pod is
   replaced. Nothing else of the StatefulSet is ever updated by the operator.
+- **Rotate a Secret**: change it, then delete the Pod (section 5).
 - **A city that never opens blocks the rollout** to a fixed image (a StatefulSet waits for the previous Pod to be
   ready): fix the cause, then `kubectl delete pod example-city-0`.
 - **Delete a `City`**: the StatefulSet and its Pod go; **the volume stays** (`data-example-city-0`; the Dolt's is
@@ -189,10 +235,36 @@ kubectl -n example logs example-city-0 -c gc
 | `Pending`, reason `OnlyOneCityPerNamespace` | another `City` of the namespace holds the place; the oldest running one keeps it |
 | `Failed`, reason `ReservedEnv` | `supervisor.env` sets a name the operator owns (the message lists them, never their values) |
 | `Seeding` for a long time, `lastError` set | `kubectl logs example-city-0 -c gc`: the clone or `gc init` output is there. Private repository: `credentialsSecretRef`. `gc init --from` refuses some sources (a `city.toml` that reserves a bead prefix, for instance) |
-| `Starting`, `lastError` "register failed" | `gc register` did not succeed and the supervisor does not list the city. The agent tries again every minute. Look at the log |
+| `Degraded`, `lastError` "register failed" | `gc register` did not succeed and the supervisor does not list the city. The agent tries again every minute. Look at the log |
 | `Starting`, `SupervisorRunning` flips | `gc supervisor run` keeps exiting: the log has its reason (`gc` of `main` wants Dolt 2.6.0 or newer on the `PATH`, and a Dolt identity, which the agent sets) |
 | `Starting`, the Pod is not ready, `lastError` "waiting for the Dolt server" | the Dolt Service does not answer from the city Pod: a NetworkPolicy, or Dolt is down |
+| `Degraded`, `Ready=False`, `lastError` "the city does not open: provider catalog is missing referenced providers…" | the `city.toml` uses a provider it does not declare: add it (section 8, "Declare the provider") |
+| the container is refused with `runAsNonRoot and image has non-numeric user` | the image's `USER` is a name: make it a number (section 2) |
 | `SupervisorRunning` stays `Unknown` | the operator cannot read the agent: outside the cluster, or a NetworkPolicy between namespaces |
+
+**Declare the provider.** An agent that uses a provider the `city.toml` does not declare stops the whole city from
+launching sessions, not only that agent: `gc` refuses the configuration (`gc-fatal: provider catalog is missing
+referenced providers`) and the city stays closed: phase `Degraded` (the city is seeded, is not open and the agent has an error to report), `Ready=False`, with the cause in `status.lastError`. For a
+built-in provider, declare it:
+
+```toml
+[providers.copilot]
+base = "builtin:copilot"
+```
+
+(`gc doctor --fix` adds the missing built-in aliases.) Fix it in the city's repository; the seed is applied once, so
+a city that was already seeded needs the file changed on its volume as well.
+
+**A named session that keeps failing is held back.** After a few failures to start, `gc` holds the starts of that
+session for up to 30 minutes, without a line in the log: the session shows as start-pending. A session with a new
+name starts at once, which is the quick way to tell a hold from a fault.
+
+**Agents as Pods, by provider.** With the `copilot` provider the agent's Pod starts when
+`sessions.provider` and `remoteMatch` send it there (seen: running 33 seconds after the request). With `opencode`,
+the agents start under ACP, as local processes of the supervisor's Pod; to have them in Pods they need
+`session = "tmux"` **and** a `gc` that carries the fix "pod-bound tmux-transport sessions get the
+store identity", which is **not upstream yet**. Without that fix `gc` refuses with `no resolved store root`; with
+it, the Pod was active in 31 seconds. `copilot` is not concerned.
 
 **`USE_GC_HOME`.** Stage 1 puts `HOME` on the volume and leaves `GC_HOME` unset (it defaults to `$HOME/.gc`, so
 the registry persists, and the supervisor's lock and socket stay in an `emptyDir`). That choice, rather than the
