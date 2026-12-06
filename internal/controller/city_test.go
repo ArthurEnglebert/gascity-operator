@@ -590,6 +590,50 @@ func TestStatusFollowsAgent(t *testing.T) {
 	}
 }
 
+// A city that does not open says why on the City itself: in status.lastError
+// and in the message of Ready, which `kubectl describe` shows.
+func TestReadyMessageCarriesWhyTheCityDoesNotOpen(t *testing.T) {
+	ns := newNamespace(t)
+	withDolt(t, ns)
+	e := newCityEnv()
+	createCity(t, gitCity(ns, "example-city"))
+
+	why := `the city does not open: provider catalog is missing referenced providers: - agent "worker": provider "copilot": add [providers.copilot] base = "builtin:copilot"`
+	e.reader.set(&agentstate.State{Phase: agentstate.PhaseStarting, Seeded: true, SupervisorRunning: true, Registered: true, LastError: why}, nil)
+	e.reconcile(t, ns, "example-city")
+	got := getCity(t, ns, "example-city")
+	ready := cond(got, ConditionReady)
+	if got.Status.LastError != why {
+		t.Fatalf("lastError = %q", got.Status.LastError)
+	}
+	if ready.Status != metav1.ConditionFalse || ready.Reason != ReasonCityNotOpen || !strings.Contains(ready.Message, why) {
+		t.Fatalf("Ready = %+v, want the cause in its message", ready)
+	}
+
+	// The city opens and the agent drops the error: nothing stale is left.
+	e.reader.set(&agentstate.State{Phase: agentstate.PhaseOpen, Seeded: true, SupervisorRunning: true, Registered: true, CityOpen: true}, nil)
+	e.reconcile(t, ns, "example-city")
+	got = getCity(t, ns, "example-city")
+	ready = cond(got, ConditionReady)
+	if got.Status.LastError != "" || ready.Status != metav1.ConditionTrue || strings.Contains(ready.Message, "does not open") {
+		t.Fatalf("stale error kept: lastError %q, Ready %+v", got.Status.LastError, ready)
+	}
+}
+
+func TestNotOpenMessage(t *testing.T) {
+	if got := notOpenMessage(""); got != "The city is not open yet." {
+		t.Fatalf("no error: %q", got)
+	}
+	if got := notOpenMessage("seed failed: git clone exited with code 128"); got != "The city is not open yet: seed failed: git clone exited with code 128" {
+		t.Fatalf("with an error: %q", got)
+	}
+	// The agent bounds its message, and the operator does not rely on it.
+	long := strings.Repeat("é", 5000)
+	if got := notOpenMessage(long); len([]rune(got)) > maxConditionDetail+len("The city is not open yet: ") || !strings.HasSuffix(got, "…") {
+		t.Fatalf("unbounded: %d characters", len([]rune(got)))
+	}
+}
+
 func TestCityReplicasAreLeftAlone(t *testing.T) {
 	ns := newNamespace(t)
 	withDolt(t, ns)

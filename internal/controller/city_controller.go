@@ -243,7 +243,7 @@ func (r *CityReconciler) fillStatus(city *gascityv1alpha1.City, sts *appsv1.Stat
 	if st.CityOpen {
 		setCondition(conds, gen, ConditionReady, metav1.ConditionTrue, ReasonCityOpen, "The city answers.")
 	} else {
-		setCondition(conds, gen, ConditionReady, metav1.ConditionFalse, ReasonCityNotOpen, "The city is not open yet.")
+		setCondition(conds, gen, ConditionReady, metav1.ConditionFalse, ReasonCityNotOpen, notOpenMessage(st.LastError))
 	}
 }
 

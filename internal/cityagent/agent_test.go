@@ -494,3 +494,63 @@ func TestScrubURLs(t *testing.T) {
 		t.Fatalf("host lost: %s", out)
 	}
 }
+
+// gc keeps the reason a city does not load and lists it on /v0/cities. The
+// agent publishes it, in one bounded line, and drops it once the city opens.
+func TestCityLoadErrorIsPublishedThenCleared(t *testing.T) {
+	msg := "provider catalog is missing referenced providers:\n- agent \"worker\": provider \"copilot\": add [providers.copilot] base = \"builtin:copilot\"\nRun `gc doctor --fix` to add missing builtin provider aliases."
+	h := newHarness(t, map[string]string{"FAKE_GC_CITY_ERROR": msg}, nil)
+	h.start()
+
+	eventually(t, "the load error to be published", 5*time.Second, func() bool {
+		return strings.Contains(h.state().LastError, "provider catalog is missing referenced providers")
+	})
+	s := h.state()
+	if strings.ContainsAny(s.LastError, "\n\r\t") {
+		t.Fatalf("the message is not on one line: %q", s.LastError)
+	}
+	if !strings.Contains(s.LastError, `provider "copilot"`) || !strings.Contains(s.LastError, "[providers.copilot]") {
+		t.Fatalf("the cause is cut: %q", s.LastError)
+	}
+	if s.CityOpen || s.Phase == agentstate.PhaseOpen {
+		t.Fatalf("a city that does not load is reported open: %+v", s)
+	}
+	if got := h.status("/readyz"); got != http.StatusServiceUnavailable {
+		t.Fatalf("/readyz = %d, want 503", got)
+	}
+
+	// The configuration is fixed: gc drops the error and opens the city.
+	if err := os.WriteFile(filepath.Join(h.dir, "healed"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the city to open", 5*time.Second, func() bool { return h.state().CityOpen })
+	eventually(t, "the stale error to go", 5*time.Second, func() bool { return h.state().LastError == "" })
+}
+
+func TestCityLoadErrorIsBoundedAndScrubbed(t *testing.T) {
+	long := "gc: bad config at https://oauth2:s3cr3t-token@git.example.com/team/city.git " + strings.Repeat("x", 5000)
+	h := newHarness(t, map[string]string{"FAKE_GC_CITY_ERROR": long}, nil)
+	h.start()
+	eventually(t, "the load error to be published", 5*time.Second, func() bool { return h.state().LastError != "" })
+	got := h.state().LastError
+	if n := len([]rune(got)); n > maxCityErrorRunes+len("the city does not open: ") {
+		t.Fatalf("the message has %d characters", n)
+	}
+	if strings.Contains(got, "s3cr3t-token") {
+		t.Fatalf("the message leaks a credential: %q", got)
+	}
+}
+
+// The message has one owner: another step that reports and then clears its own
+// error does not wipe it, and the next poll puts it back.
+func TestCityLoadErrorSurvivesOtherSteps(t *testing.T) {
+	h := newHarness(t, map[string]string{"FAKE_GC_CITY_ERROR": "agent \"a\": provider \"p\" is missing"}, nil)
+	h.start()
+	eventually(t, "the load error to be published", 5*time.Second, func() bool { return h.state().LastError != "" })
+	// Another step reports, then clears, its own error: the load error stays.
+	h.a.setErr(errRegister, "register failed: gc register exited with code 1")
+	h.a.clearErr(errRegister)
+	eventually(t, "the load error to be published again", 5*time.Second, func() bool {
+		return strings.Contains(h.state().LastError, `provider "p" is missing`)
+	})
+}

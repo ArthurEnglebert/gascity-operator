@@ -46,6 +46,7 @@ const (
 	errSeed     = "seed"
 	errRegister = "register"
 	errGC       = "gc"
+	errCity     = "city" // gc lists the city but cannot open it
 )
 
 // registrationDropPolls is how many consecutive polls may miss the city on
@@ -298,9 +299,11 @@ func (a *Agent) poll(ctx context.Context) {
 		return
 	}
 	listed := false
+	cityErr := ""
 	for _, c := range cities {
 		if c.Name == a.cfg.CityName {
 			listed = true
+			cityErr = c.Error
 		}
 	}
 	if listed {
@@ -316,6 +319,7 @@ func (a *Agent) poll(ctx context.Context) {
 	if listed {
 		open, _ = a.gc.CityOpen(ctx, a.cfg.CityName)
 	}
+	a.publishCityError(listed && !open, cityErr)
 	a.update(func(s *agentstate.State) {
 		s.Registered = listed
 		s.CityOpen = open
@@ -325,6 +329,28 @@ func (a *Agent) poll(ctx context.Context) {
 			s.Phase = agentstate.PhaseStarting
 		}
 	})
+}
+
+// publishCityError puts the reason gc gives for a city it lists but cannot open
+// into LastError, and takes it out as soon as it no longer applies: the city
+// opened, gc no longer lists it, or gc no longer carries an error for it. It
+// is logged once per message, not at each poll.
+func (a *Agent) publishCityError(failing bool, raw string) {
+	text := ""
+	if failing {
+		text = cityErrorText(raw)
+	}
+	if text == "" {
+		a.clearErr(errCity)
+		return
+	}
+	msg := "the city does not open: " + text
+	a.mu.Lock()
+	same := a.errSrc == errCity && a.state.LastError == msg
+	a.mu.Unlock()
+	if !same {
+		a.setErr(errCity, msg)
+	}
 }
 
 // register runs one attempt, then waits RetryInterval before another may

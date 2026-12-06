@@ -62,3 +62,22 @@ func cityPhase(podExists bool, st *agentstate.State, lastErr string) string {
 		return gascityv1alpha1.CityPhaseStarting
 	}
 }
+
+// maxConditionDetail bounds what the agent's last error adds to a condition
+// message. The agent already bounds its message; the operator does not take
+// that for granted, since the text comes from a Pod.
+const maxConditionDetail = 1000
+
+// notOpenMessage is the message of Ready=False (CityNotOpen): when the agent
+// reports an error, the cause comes with it.
+func notOpenMessage(lastErr string) string {
+	const base = "The city is not open yet."
+	if lastErr == "" {
+		return base
+	}
+	r := []rune(lastErr)
+	if len(r) > maxConditionDetail {
+		lastErr = string(r[:maxConditionDetail-1]) + "…"
+	}
+	return base[:len(base)-1] + ": " + lastErr
+}
