@@ -45,7 +45,7 @@ func (r *DoltClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, nil
 	}
 
-	winner, err := r.winner(ctx, dc.Namespace)
+	winner, err := doltWinner(ctx, r.Client, dc.Namespace)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -98,11 +98,11 @@ func (r *DoltClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	return ctrl.Result{}, r.Status().Update(ctx, dc)
 }
 
-// winner lists the namespace's DoltClusters and returns the one that keeps
-// the place.
-func (r *DoltClusterReconciler) winner(ctx context.Context, ns string) (string, error) {
+// doltWinner lists the namespace's DoltClusters and returns the one that keeps
+// the place ("" when there is none).
+func doltWinner(ctx context.Context, c client.Client, ns string) (string, error) {
 	list := &gascityv1alpha1.DoltClusterList{}
-	if err := r.List(ctx, list, client.InNamespace(ns)); err != nil {
+	if err := c.List(ctx, list, client.InNamespace(ns)); err != nil {
 		return "", err
 	}
 	var cs []Candidate
@@ -114,7 +114,7 @@ func (r *DoltClusterReconciler) winner(ctx context.Context, ns string) (string, 
 		cs = append(cs, Candidate{
 			Name:    d.Name,
 			Created: d.CreationTimestamp.Time,
-			Holder:  d.Status.ObservedGeneration > 0 || ownsStatefulSet(ctx, r.Client, d, DoltStatefulSetName(d.Name)),
+			Holder:  d.Status.ObservedGeneration > 0 || ownsStatefulSet(ctx, c, d, DoltStatefulSetName(d.Name)),
 		})
 	}
 	return Winner(cs), nil
