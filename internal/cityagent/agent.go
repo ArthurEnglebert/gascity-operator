@@ -295,6 +295,11 @@ func (a *Agent) poll(ctx context.Context) {
 	a.mu.Lock()
 	a.lastOK = a.now()
 	a.mu.Unlock()
+	// The child answers, so it holds the place: whatever was said about a
+	// foreign supervisor (notably "does not stop", left by the reclaim that
+	// came just before this child started) is over. reclaim only runs while the
+	// child is not running, so nothing else would take that message away.
+	a.clearErr(errForeign)
 	a.update(func(s *agentstate.State) {
 		if version != "" {
 			s.GCVersion = version

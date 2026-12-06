@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -195,4 +196,68 @@ func TestForeignSupervisorIsStoppedBeforeTheChildStarts(t *testing.T) {
 		t.Fatalf("supervisorRestarts = %d, want 0: nothing was restarted", n)
 	}
 	eventually(t, "the city to open", 10*time.Second, func() bool { return h.status("/readyz") == 200 })
+}
+
+// ghostTable is the real process table plus one gc supervisor run that cannot
+// be stopped (a process stuck in the kernel) until the test lets it go.
+type ghostTable struct {
+	ProcTable
+	mu   sync.Mutex
+	pid  int
+	args []string
+	gone bool
+}
+
+func (g *ghostTable) List() ([]ProcInfo, error) {
+	list, err := g.ProcTable.List()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if err == nil && !g.gone {
+		list = append(list, ProcInfo{Pid: g.pid, PPid: os.Getpid(), Args: g.args})
+	}
+	return list, err
+}
+
+func (g *ghostTable) Signal(pid int, sig syscall.Signal) error {
+	if pid == g.pid {
+		return nil // survives SIGTERM, and SIGKILL
+	}
+	return g.ProcTable.Signal(pid, sig)
+}
+
+func (g *ghostTable) release() {
+	g.mu.Lock()
+	g.gone = true
+	g.mu.Unlock()
+}
+
+// The head of the loop's reclaim ends on "does not stop": the foreign one is
+// still listed after SIGKILL. The loop starts the child all the same, in the
+// same turn, and no reclaim comes before the child exits. When the foreign one
+// finally goes and the child holds the place, the message (which sends the
+// reader to delete a healthy Pod) must go too, with no help from a reclaim.
+func TestDoesNotStopIsClearedOnceTheChildHoldsThePlace(t *testing.T) {
+	h := realAgent(t, nil)
+	ghost := &ghostTable{ProcTable: h.a.table, pid: 4000000, args: []string{h.cfg.GCBin, "supervisor", "run"}}
+	ghost.gone = true // not there yet
+	h.a.table = ghost
+	h.a.cfg.StopTimeout = 300 * time.Millisecond
+	h.a.killWait = 200 * time.Millisecond
+	h.start()
+	eventually(t, "the city to open", 10*time.Second, func() bool { return h.status("/readyz") == 200 })
+	first := h.onlyTheAgentsChild(5 * time.Second)
+
+	ghost.mu.Lock()
+	ghost.gone = false
+	ghost.mu.Unlock()
+	if err := syscall.Kill(first, syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a new child of the agent", 15*time.Second, func() bool {
+		pid := int(h.state().SupervisorPID)
+		return pid != 0 && pid != first
+	})
+	ghost.release()
+	eventually(t, "the city to open again", 10*time.Second, func() bool { return h.status("/readyz") == 200 })
+	eventually(t, "the error to be cleared", 5*time.Second, func() bool { return h.state().LastError == "" })
 }
