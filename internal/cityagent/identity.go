@@ -3,6 +3,7 @@ package cityagent
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 )
@@ -53,6 +54,13 @@ func (s *cmdSteps) must(ctx context.Context, limit time.Duration, name string, s
 // usage statistics. Every command is idempotent. Without a Dolt identity, gc
 // refuses to start ("Missing Dolt config").
 func (s *cmdSteps) Identities(ctx context.Context) error {
+	// HOME is on the volume and does not exist on a fresh one; git, dolt and
+	// gc all write there.
+	if home := os.Getenv("HOME"); home != "" {
+		if err := os.MkdirAll(home, 0o755); err != nil {
+			return fmt.Errorf("cannot create the home directory")
+		}
+	}
 	git := func(args ...string) Spec {
 		return Spec{Path: s.cfg.GitBin, Args: append([]string{s.cfg.GitBin, "config", "--global"}, args...)}
 	}

@@ -374,3 +374,15 @@ func TestRegisterNonZeroExitTolerated(t *testing.T) {
 		t.Fatalf("LastError = %q", got)
 	}
 }
+
+func TestIdentitiesCreateHome(t *testing.T) {
+	e := newStepsEnv(t, nil)
+	home := filepath.Join(t.TempDir(), "gc", "home")
+	t.Setenv("HOME", home)
+	if err := e.steps.Identities(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(home) {
+		t.Fatal("HOME was not created")
+	}
+}
