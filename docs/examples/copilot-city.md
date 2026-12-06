@@ -75,8 +75,8 @@ into them (see section 4):
 provider = "copilot"
 
 # Without this table the whole city stops launching sessions: gc refuses the configuration with
-# "provider catalog is missing referenced providers", and the City stays Starting, Ready=False, with
-# that sentence in status.lastError.
+# "provider catalog is missing referenced providers", and the City stays Degraded (not open, with an error
+# to report), Ready=False, with that sentence in status.lastError.
 [providers.copilot]
 base = "builtin:copilot"
 ```
@@ -158,7 +158,7 @@ Set the Pods' settings on the `City`:
 ```
 
 A session Pod that `copilot` starts without a token was seen to stop on the question "Do you trust the files in
-this folder?": when a session sits there, check first that the token reached the Pod. After a few failed starts,
+this folder?" (running at 33 s, active at 56 s). Whether the question goes away with a token was not tried. After a few failed starts,
 `gc` holds the starts of a named session for up to 30 minutes, without a log line; a session with a new name
 starts at once. (With the `opencode` provider the agents are local processes of the supervisor's Pod unless they
 use `session = "tmux"` and a `gc` that carries a fix not yet upstream: `docs/install.md`, section 8.)

@@ -235,16 +235,16 @@ kubectl -n example logs example-city-0 -c gc
 | `Pending`, reason `OnlyOneCityPerNamespace` | another `City` of the namespace holds the place; the oldest running one keeps it |
 | `Failed`, reason `ReservedEnv` | `supervisor.env` sets a name the operator owns (the message lists them, never their values) |
 | `Seeding` for a long time, `lastError` set | `kubectl logs example-city-0 -c gc`: the clone or `gc init` output is there. Private repository: `credentialsSecretRef`. `gc init --from` refuses some sources (a `city.toml` that reserves a bead prefix, for instance) |
-| `Starting`, `lastError` "register failed" | `gc register` did not succeed and the supervisor does not list the city. The agent tries again every minute. Look at the log |
+| `Degraded`, `lastError` "register failed" | `gc register` did not succeed and the supervisor does not list the city. The agent tries again every minute. Look at the log |
 | `Starting`, `SupervisorRunning` flips | `gc supervisor run` keeps exiting: the log has its reason (`gc` of `main` wants Dolt 2.6.0 or newer on the `PATH`, and a Dolt identity, which the agent sets) |
 | `Starting`, the Pod is not ready, `lastError` "waiting for the Dolt server" | the Dolt Service does not answer from the city Pod: a NetworkPolicy, or Dolt is down |
-| `Starting`, `Ready=False`, `lastError` "the city does not open: provider catalog is missing referenced providers…" | the `city.toml` uses a provider it does not declare: add it (section 8, "Declare the provider") |
+| `Degraded`, `Ready=False`, `lastError` "the city does not open: provider catalog is missing referenced providers…" | the `city.toml` uses a provider it does not declare: add it (section 8, "Declare the provider") |
 | the container is refused with `runAsNonRoot and image has non-numeric user` | the image's `USER` is a name: make it a number (section 2) |
 | `SupervisorRunning` stays `Unknown` | the operator cannot read the agent: outside the cluster, or a NetworkPolicy between namespaces |
 
 **Declare the provider.** An agent that uses a provider the `city.toml` does not declare stops the whole city from
 launching sessions, not only that agent: `gc` refuses the configuration (`gc-fatal: provider catalog is missing
-referenced providers`) and the city stays `Starting`, `Ready=False`, with the cause in `status.lastError`. For a
+referenced providers`) and the city stays closed: phase `Degraded` (the city is seeded, is not open and the agent has an error to report), `Ready=False`, with the cause in `status.lastError`. For a
 built-in provider, declare it:
 
 ```toml

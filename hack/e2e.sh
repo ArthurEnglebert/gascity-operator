@@ -173,7 +173,7 @@ run kubectl get crd cities.gascity.com doltclusters.gascity.com
 run kubectl get clusterrole gascity-supervisor
 
 # ---------------------------------------------------------------------------
-step "2. a namespace, and a Dolt" "DoltCluster $DOLT Ready (a Pod $DOLT-dolt-0 on its own volume, the image pulled with the Secret when there is one)"
+step "2. a namespace, and a Dolt" "DoltCluster $DOLT Ready (a Pod $DOLT-dolt-0 on its own volume)"
 runsh "kubectl create namespace '$NS' --dry-run=client -o yaml | kubectl apply -f -"
 if [ -n "$IMAGE_PULL_SECRET" ] && [ "$DRY" = 0 ] && ! k get secret "$IMAGE_PULL_SECRET" >/dev/null 2>&1; then
   fail "the Secret $IMAGE_PULL_SECRET does not exist in $NS" \
