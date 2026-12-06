@@ -168,6 +168,17 @@ type K8sSessionSpec struct {
 
 	// +optional
 	PriorityClassName string `json:"priorityClassName,omitempty"`
+
+	// ImagePullSecrets lets the session Pods pull their image from a private
+	// registry. gc sets none on the Pods it creates, so the operator puts them
+	// on the ServiceAccount the Pods run as (<city>-agent), and Kubernetes adds
+	// them to each Pod. Empty means the secrets of supervisor.imagePullSecrets
+	// (the session image defaults to the supervisor's, so the same registry).
+	// A secret someone else added to that ServiceAccount by hand is kept; only
+	// the ones the operator added are removed when they leave this list.
+	// +kubebuilder:validation:MaxItems=16
+	// +optional
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
 }
 
 // SessionsSpec configures how sessions run.

@@ -104,6 +104,33 @@ spec:
                       image:
                         description: Image of the session Pods. Empty means supervisor.image.
                         type: string
+                      imagePullSecrets:
+                        description: |-
+                          ImagePullSecrets lets the session Pods pull their image from a private
+                          registry. gc sets none on the Pods it creates, so the operator puts them
+                          on the ServiceAccount the Pods run as (<city>-agent), and Kubernetes adds
+                          them to each Pod. Empty means the secrets of supervisor.imagePullSecrets
+                          (the session image defaults to the supervisor's, so the same registry).
+                          A secret someone else added to that ServiceAccount by hand is kept; only
+                          the ones the operator added are removed when they leave this list.
+                        items:
+                          description: |-
+                            LocalObjectReference contains enough information to let you locate the
+                            referenced object inside the same namespace.
+                          properties:
+                            name:
+                              default: ""
+                              description: |-
+                                Name of the referent.
+                                This field is effectively required, but due to backwards compatibility is
+                                allowed to be empty. Instances of this type with an empty value here are
+                                almost certainly wrong.
+                                More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                              type: string
+                          type: object
+                          x-kubernetes-map-type: atomic
+                        maxItems: 16
+                        type: array
                       prebaked:
                         description: Prebaked says the session image already holds
                           the city's tools.

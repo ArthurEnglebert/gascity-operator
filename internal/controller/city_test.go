@@ -634,6 +634,140 @@ func TestNotOpenMessage(t *testing.T) {
 	}
 }
 
+// --- image pull secrets of the sessions ---------------------------------------
+
+func refs(names ...string) []corev1.LocalObjectReference {
+	var out []corev1.LocalObjectReference
+	for _, n := range names {
+		out = append(out, corev1.LocalObjectReference{Name: n})
+	}
+	return out
+}
+
+func refNames(r []corev1.LocalObjectReference) []string {
+	out := []string{}
+	for _, x := range r {
+		out = append(out, x.Name)
+	}
+	return out
+}
+
+func TestSessionPullSecretsDefaultToTheSupervisors(t *testing.T) {
+	c := gitCity("ns", "example-city")
+	c.Spec.Supervisor.ImagePullSecrets = refs("registry-a", "", "registry-a", "registry-b")
+	if got := refNames(sessionPullSecrets(c)); !reflect.DeepEqual(got, []string{"registry-a", "registry-b"}) {
+		t.Fatalf("default = %v, want the supervisor's, deduplicated and without empty names", got)
+	}
+	c.Spec.Sessions.K8s.ImagePullSecrets = refs("agents-only")
+	if got := refNames(sessionPullSecrets(c)); !reflect.DeepEqual(got, []string{"agents-only"}) {
+		t.Fatalf("explicit = %v, want only the sessions' own", got)
+	}
+	c.Spec.Sessions.K8s.ImagePullSecrets = nil
+	c.Spec.Supervisor.ImagePullSecrets = nil
+	if got := sessionPullSecrets(c); len(got) != 0 {
+		t.Fatalf("nothing to pull with = %v", got)
+	}
+}
+
+func TestMergePullSecrets(t *testing.T) {
+	cases := []struct {
+		name    string
+		current []string
+		ann     string
+		want    []string
+		out     []string
+		outAnn  string
+	}{
+		{"adds what is wanted", nil, "", []string{"a", "b"}, []string{"a", "b"}, "a,b"},
+		{"keeps a hand-made entry in its place", []string{"mine"}, "", []string{"a"}, []string{"mine", "a"}, "a"},
+		{"removes what it added and no longer wants", []string{"mine", "a", "b"}, "a,b", []string{"b"}, []string{"mine", "b"}, "b"},
+		{"removes all of its own and leaves the rest", []string{"mine", "a"}, "a", nil, []string{"mine"}, ""},
+		{"never takes over a name that was there by hand", []string{"a"}, "", []string{"a"}, []string{"a"}, ""},
+		{"a hand-made entry the operator does not want any more stays", []string{"a"}, "", nil, []string{"a"}, ""},
+		{"puts back one that was removed by hand", []string{"mine"}, "a", []string{"a"}, []string{"mine", "a"}, "a"},
+		{"is stable", []string{"mine", "a"}, "a", []string{"a"}, []string{"mine", "a"}, "a"},
+		{"drops a duplicate", []string{"a", "a"}, "a", []string{"a"}, []string{"a"}, "a"},
+	}
+	for _, c := range cases {
+		got, ann := mergePullSecrets(refs(c.current...), c.ann, refs(c.want...))
+		if !reflect.DeepEqual(refNames(got), c.out) || ann != c.outAnn {
+			t.Errorf("%s: got %v %q, want %v %q", c.name, refNames(got), ann, c.out, c.outAnn)
+		}
+	}
+}
+
+func getSA(t *testing.T, ns, name string) *corev1.ServiceAccount {
+	t.Helper()
+	sa := &corev1.ServiceAccount{}
+	if err := k8s.Get(context.Background(), key(ns, name), sa); err != nil {
+		t.Fatal(err)
+	}
+	return sa
+}
+
+func TestAgentServiceAccountCarriesThePullSecrets(t *testing.T) {
+	ns := newNamespace(t)
+	withDolt(t, ns)
+	e := newCityEnv()
+	c := gitCity(ns, "example-city")
+	c.Spec.Supervisor.ImagePullSecrets = refs("registry")
+	c.Spec.Sessions.K8s.ImagePullSecrets = refs("agents")
+	createCity(t, c)
+	e.reconcile(t, ns, "example-city")
+
+	if got := refNames(getSA(t, ns, "example-city-agent").ImagePullSecrets); !reflect.DeepEqual(got, []string{"agents"}) {
+		t.Fatalf("agent account pulls with %v", got)
+	}
+	// The supervisor's account has none: its Pod names its own.
+	if got := getSA(t, ns, "example-city-supervisor").ImagePullSecrets; len(got) != 0 {
+		t.Fatalf("supervisor account pulls with %v", got)
+	}
+
+	// Somebody adds a secret to the account by hand: it survives the next passes.
+	sa := getSA(t, ns, "example-city-agent")
+	sa.ImagePullSecrets = append(sa.ImagePullSecrets, corev1.LocalObjectReference{Name: "by-hand"})
+	if err := k8s.Update(context.Background(), sa); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t, ns, "example-city")
+	if got := refNames(getSA(t, ns, "example-city-agent").ImagePullSecrets); !reflect.DeepEqual(got, []string{"agents", "by-hand"}) {
+		t.Fatalf("after a hand-made addition: %v", got)
+	}
+
+	// The spec changes: only what the operator added is replaced.
+	got := getCity(t, ns, "example-city")
+	got.Spec.Sessions.K8s.ImagePullSecrets = refs("other")
+	if err := k8s.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t, ns, "example-city")
+	sa = getSA(t, ns, "example-city-agent")
+	if names := refNames(sa.ImagePullSecrets); !reflect.DeepEqual(names, []string{"by-hand", "other"}) {
+		t.Fatalf("after a change of the list: %v", names)
+	}
+	if sa.Annotations[AnnotationPullSecrets] != "other" {
+		t.Fatalf("annotation = %q", sa.Annotations[AnnotationPullSecrets])
+	}
+
+	// The field is emptied: the supervisor's secrets are the default.
+	got = getCity(t, ns, "example-city")
+	got.Spec.Sessions.K8s.ImagePullSecrets = nil
+	if err := k8s.Update(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t, ns, "example-city")
+	if names := refNames(getSA(t, ns, "example-city-agent").ImagePullSecrets); !reflect.DeepEqual(names, []string{"by-hand", "registry"}) {
+		t.Fatalf("after falling back to the supervisor's: %v", names)
+	}
+
+	// An unchanged spec writes nothing.
+	before := getSA(t, ns, "example-city-agent")
+	e.reconcile(t, ns, "example-city")
+	if after := getSA(t, ns, "example-city-agent"); after.ResourceVersion != before.ResourceVersion {
+		t.Fatal("the account was written again with nothing to change")
+	}
+}
+
 func TestCityReplicasAreLeftAlone(t *testing.T) {
 	ns := newNamespace(t)
 	withDolt(t, ns)
