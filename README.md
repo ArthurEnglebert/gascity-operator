@@ -80,7 +80,7 @@ example-city   Ready   True    v1.5.1   12m
 `phase` is `Pending`, `Seeding`, `Starting`, `Ready`, `Degraded` or `Failed`. Conditions: `Ready` (the city
 answers on the supervisor's route), `SupervisorRunning` (the agent says `gc supervisor run` is alive),
 `StoreReachable` (the operator opened a TCP connection to the Dolt Service; **it never restarts anything**).
-`status.gcVersion` is what `gc` reports, `status.lastError` is the last message the agent composed itself, and
+`status.gcVersion` is what `gc` reports, `status.lastError` is the last message the agent composed itself (for a city that does not open, a bounded excerpt of the reason `gc` gives, which also ends the message of `Ready`), and
 `status.supervisorRestarts` counts the restarts of `gc` by the agent. Command output (a failed `git clone`, for
 example) goes to the container's log, never to the status: `kubectl logs example-city-0 -c gc`.
 
