@@ -147,10 +147,14 @@ func (a *Agent) foreign() []ProcInfo {
 // reclaim stops every foreign gc supervisor run: SIGTERM, StopTimeout of
 // grace, then SIGKILL. It returns how many it found. It is called when the
 // agent's child is not running, and does nothing, without a signal, when
-// there is none. While it works, LastError says so.
+// there is none. While it works, LastError says so, and it stops saying so
+// as soon as a call finds nothing.
 func (a *Agent) reclaim(ctx context.Context) int {
 	found := a.foreign()
 	if len(found) == 0 {
+		// A "does not stop" left by an earlier call ends here: nothing holds the
+		// place any more, and nothing else would take the message away.
+		a.clearErr(errForeign)
 		return 0
 	}
 	a.setErr(errForeign, "another gc supervisor run holds the place: stopping it")

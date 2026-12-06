@@ -145,6 +145,17 @@ func TestReclaimReportsWhatCannotBeStopped(t *testing.T) {
 	if got := a.State().LastError; !strings.Contains(got, "does not stop") {
 		t.Fatalf("LastError = %q", got)
 	}
+	// The process finally goes: the next look, which comes before the next start
+	// of the agent's child, takes the message away.
+	tab.fakeTable.mu.Lock()
+	tab.fakeTable.procs = nil
+	tab.fakeTable.mu.Unlock()
+	if n := a.reclaim(t.Context()); n != 0 {
+		t.Fatalf("reclaim found %d, want 0", n)
+	}
+	if got := a.State().LastError; got != "" {
+		t.Fatalf("LastError = %q once nothing holds the place", got)
+	}
 }
 
 type stuckTable struct{ fakeTable }
