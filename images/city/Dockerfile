@@ -23,8 +23,8 @@
 # when the argument is set; a harness that needs a newer node than Ubuntu's
 # needs an image of your own.
 #
-# This file was written without access to docker: it has not been built by its
-# author, with or without the argument. The versions and checksums of bd below
+# Built once with kaniko (amd64), with HARNESS_NPM_PACKAGE set, for the run of
+# hack/e2e.sh; not with docker itself, and not without the argument. The versions and checksums of bd below
 # are those pinned by gc's own CI (.github/scripts/install-bd-archive.sh); the
 # Dolt binary is taken from the official image of the Dolt version that
 # DoltCluster runs.

@@ -4,8 +4,8 @@
 #
 #   docker build -t registry.example.com/gascity-operator:dev .
 #
-# This file was written without access to docker: it has not been built by its
-# author. The base images are pinned by tag; pin them by digest for a release.
+# Built once with kaniko (amd64), for the run of hack/e2e.sh; not with docker
+# itself. The base images are pinned by tag; pin them by digest for a release.
 
 ARG GO_VERSION=1.27.4
 FROM golang:${GO_VERSION}-bookworm AS build

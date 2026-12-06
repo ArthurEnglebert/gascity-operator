@@ -9,10 +9,13 @@ and you get a city that is open, that comes back by itself, and whose secrets ar
 what it leaves for later. Nothing here is stable: the API group `gascity.com` and the version `v1alpha1` are
 placeholders chosen for a proposal to the maintainers of Gas City.
 
-**Not run on a cluster yet.** The unit tests, the `envtest` suites (a real `kube-apiserver` and `etcd`) and the
-tests of the city agent against a fake `gc` pass. The images were never built and `hack/e2e.sh` was never played
-on a real cluster: the environment this was written in has neither docker nor a cluster. Treat the first run as
-the test it is.
+**Run end to end on one cluster.** `hack/e2e.sh` ran to the end on a k3s 1.36 cluster (two nodes, node-local
+volumes, a private registry, a private git repository), with both images built from this repository: the
+operator, and the reference city image with `gc` built from `main` and the Copilot CLI installed. The unit
+tests, the `envtest` suites (a real `kube-apiserver` and `etcd`) and the tests of the city agent against a fake
+`gc` pass. That is one cluster, one storage class, amd64 only, and a harness without a token: its session Pod
+starts and stops at the first screen. A session that talks to its model was seen in an earlier trial, with
+another harness. Treat your first run as a test too.
 
 ## Two objects
 
