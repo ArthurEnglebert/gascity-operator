@@ -206,11 +206,16 @@ func fakeRegisterSpawn(dir, mode string) int {
 	case "delay":
 		// Starts counting once the test writes "go", just before it stops the
 		// supervisor, so that the delay does not depend on how fast the test is.
-		for i := 0; i < 2000; i++ {
+		seen := false
+		for i := 0; i < 2000 && !seen; i++ {
 			if _, err := os.Stat(filepath.Join(dir, "go")); err == nil {
+				seen = true
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
+		}
+		if !seen {
+			return 3 // no witness: the test never began, so nothing is started
 		}
 		time.Sleep(time.Duration(envInt("FAKE_GC_REGISTER_DELAY_MS")) * time.Millisecond)
 	}
