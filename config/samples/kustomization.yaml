@@ -1,0 +1,3 @@
+resources:
+  - doltcluster.yaml
+  - city.yaml

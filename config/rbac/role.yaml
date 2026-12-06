@@ -50,6 +50,13 @@ rules:
 - apiGroups:
   - gascity.com
   resources:
+  - cities/finalizers
+  - doltclusters/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - gascity.com
+  resources:
   - cities/status
   - doltclusters/status
   verbs:

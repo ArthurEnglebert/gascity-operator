@@ -1,0 +1,5 @@
+apiVersion: gascity.com/v1alpha1
+kind: DoltCluster
+metadata:
+  name: main
+spec: {}

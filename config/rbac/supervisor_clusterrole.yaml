@@ -1,0 +1,17 @@
+# What a city's supervisor needs to run its sessions as Pods of its own
+# namespace: exactly the calls of internal/runtime/k8s in gc (create, get, list
+# and delete on pods; exec). The operator binds this ClusterRole to a city's
+# supervisor ServiceAccount with a RoleBinding; it never creates a Role that
+# carries pods/exec, which RBAC would refuse unless the operator held
+# pods/exec itself.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: gascity-supervisor
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create", "get"]

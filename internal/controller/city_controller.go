@@ -40,6 +40,7 @@ type CityReconciler struct {
 //
 // +kubebuilder:rbac:groups=gascity.com,resources=cities,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=gascity.com,resources=cities/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=gascity.com,resources=cities/finalizers;doltclusters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=gascity.com,resources=doltclusters,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;serviceaccounts,verbs=get;list;watch;create;update;patch;delete
