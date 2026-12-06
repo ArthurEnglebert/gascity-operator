@@ -34,6 +34,15 @@ import (
 //	FAKE_GC_EXIT_MS     exit with code 3 after this long ...
 //	FAKE_GC_EXIT_RUNS   ... during the first N runs only
 //	FAKE_GC_IGNORE_TERM ignore SIGTERM
+//	FAKE_GC_STOP_MS     on SIGTERM, `supervisor run` closes its socket at once and
+//	                    leaves this many milliseconds later (gc releases the socket
+//	                    before it is done stopping)
+//	FAKE_GC_REGISTER_SPAWN
+//	                    `register` stays running, then starts a detached
+//	                    `supervisor run`, as the real one does when it finds no
+//	                    supervisor: "term" waits until the running one is stopping,
+//	                    "delay" waits FAKE_GC_REGISTER_DELAY_MS. The witness
+//	                    "spawned" says it did.
 //	FAKE_GC_CITY_ERROR  the city fails to load: /v0/cities carries this text in
 //	                    the "error" field of the city and its route stays 404,
 //	                    until the test creates "healed" in FAKE_GC_DIR
@@ -80,6 +89,9 @@ func fakeMain(args []string) int {
 		return fakeInit(args)
 	case "register":
 		_ = os.WriteFile(filepath.Join(dir, "registered"), nil, 0o644)
+		if mode := os.Getenv("FAKE_GC_REGISTER_SPAWN"); mode != "" {
+			return fakeRegisterSpawn(dir, mode)
+		}
 		return envInt("FAKE_GC_REGISTER_EXIT")
 	case "exit1":
 		return 1
@@ -179,7 +191,38 @@ func envInt(name string) int {
 	return n
 }
 
+// fakeRegisterSpawn is `gc register` finding no supervisor and starting one,
+// detached (its own session), as ensureSupervisorRunning does.
+func fakeRegisterSpawn(dir, mode string) int {
+	switch mode {
+	case "term":
+		for i := 0; i < 2000; i++ {
+			if _, err := os.Stat(filepath.Join(dir, "term")); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+	case "delay":
+		time.Sleep(time.Duration(envInt("FAKE_GC_REGISTER_DELAY_MS")) * time.Millisecond)
+	}
+	_ = os.WriteFile(filepath.Join(dir, "spawned"), nil, 0o644)
+	c := exec.Command(os.Args[0], "supervisor", "run")
+	c.Env = os.Environ()
+	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := c.Start(); err != nil {
+		return 2
+	}
+	return 0
+}
+
 func fakeSupervisor(dir string) int {
+	// Like gc, it leaves at once, with code 1, when another one holds the place.
+	ln, err := net.Listen("tcp", os.Getenv("FAKE_GC_ADDR"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "gc supervisor: supervisor already running")
+		return 1
+	}
 	runs := 1
 	if b, err := os.ReadFile(filepath.Join(dir, "runs")); err == nil {
 		n, _ := strconv.Atoi(strings.TrimSpace(string(b)))
@@ -235,7 +278,7 @@ func fakeSupervisor(dir string) int {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "version": version, "city": city})
 	})
-	go func() { _ = http.ListenAndServe(os.Getenv("FAKE_GC_ADDR"), mux) }()
+	go func() { _ = http.Serve(ln, mux) }()
 
 	if ms := envInt("FAKE_GC_EXIT_MS"); ms > 0 && runs <= envInt("FAKE_GC_EXIT_RUNS") {
 		time.AfterFunc(time.Duration(ms)*time.Millisecond, func() { os.Exit(3) })
@@ -247,6 +290,8 @@ func fakeSupervisor(dir string) int {
 			continue
 		}
 		_ = os.WriteFile(filepath.Join(dir, "term"), []byte("1"), 0o644)
+		ln.Close()
+		time.Sleep(time.Duration(envInt("FAKE_GC_STOP_MS")) * time.Millisecond)
 		return 0
 	}
 	return 0
