@@ -41,7 +41,7 @@ import (
 //	                    `register` stays running, then starts a detached
 //	                    `supervisor run`, as the real one does when it finds no
 //	                    supervisor: "term" waits until the running one is stopping,
-//	                    "delay" waits FAKE_GC_REGISTER_DELAY_MS. The witness
+//	                    "delay" waits for the witness "go", then FAKE_GC_REGISTER_DELAY_MS. The witness
 //	                    "spawned" says it did.
 //	FAKE_GC_CITY_ERROR  the city fails to load: /v0/cities carries this text in
 //	                    the "error" field of the city and its route stays 404,
@@ -204,6 +204,14 @@ func fakeRegisterSpawn(dir, mode string) int {
 		}
 		time.Sleep(50 * time.Millisecond)
 	case "delay":
+		// Starts counting once the test writes "go", just before it stops the
+		// supervisor, so that the delay does not depend on how fast the test is.
+		for i := 0; i < 2000; i++ {
+			if _, err := os.Stat(filepath.Join(dir, "go")); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		time.Sleep(time.Duration(envInt("FAKE_GC_REGISTER_DELAY_MS")) * time.Millisecond)
 	}
 	_ = os.WriteFile(filepath.Join(dir, "spawned"), nil, 0o644)

@@ -34,6 +34,7 @@ func realAgent(t *testing.T, env map[string]string) *harness {
 	h.cfg = cfg
 	h.a = NewAgent(cfg)
 	h.a.logf = t.Logf
+	h.a.steps.(*cmdSteps).logf = t.Logf // NewAgent gave the steps the agent's own logger
 	// Whatever a failing test leaves running below this process is stopped.
 	t.Cleanup(func() { stopStrays(t, cfg.GCBin) })
 	return h
@@ -82,6 +83,18 @@ func (h *harness) onlyTheAgentsChild(within time.Duration) int {
 	return pid
 }
 
+// anotherChild waits for the agent's child to be one that is not old, and
+// then for it to be the only one: right after the kill the agent has not seen
+// the old child go, and /state still shows it.
+func (h *harness) anotherChild(old int, within time.Duration) int {
+	h.t.Helper()
+	eventually(h.t, "a new child of the agent", within, func() bool {
+		pid := int(h.state().SupervisorPID)
+		return pid != 0 && pid != old
+	})
+	return h.onlyTheAgentsChild(within)
+}
+
 // The race of the e2e step 7: the supervisor is told to stop and releases its
 // socket before it is gone; a `gc register` that is in flight finds no
 // supervisor and starts one, detached. When the agent's child is gone the
@@ -102,7 +115,7 @@ func TestRegisterStartingASupervisorDuringTheStop(t *testing.T) {
 	eventually(t, "the register to have started its supervisor", 5*time.Second, func() bool {
 		return exists(filepath.Join(h.dir, "spawned"))
 	})
-	second := h.onlyTheAgentsChild(15 * time.Second)
+	second := h.anotherChild(first, 15*time.Second)
 	if second == first {
 		t.Fatalf("the agent's child is still PID %d, which was told to stop", first)
 	}
@@ -123,10 +136,14 @@ func TestRegisterIsStoppedWhenTheChildExits(t *testing.T) {
 	h.start()
 	eventually(t, "the city to open", 10*time.Second, func() bool { return h.status("/readyz") == 200 })
 	first := h.onlyTheAgentsChild(5 * time.Second)
+	// The register waits for this before it starts counting its delay.
+	if err := os.WriteFile(filepath.Join(h.dir, "go"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := syscall.Kill(first, syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
-	second := h.onlyTheAgentsChild(15 * time.Second)
+	second := h.anotherChild(first, 15*time.Second)
 	if second == first {
 		t.Fatal("the agent's child was not started again")
 	}
