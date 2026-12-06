@@ -9,10 +9,24 @@
 # no default on purpose: the version is the user's decision (see
 # docs/install.md for what each version can and cannot do with this operator).
 #
+# HARNESS_NPM_PACKAGE (empty by default) installs a coding agent's command line
+# with npm, so that the sessions of the city have a model provider to launch.
+# It is a package with its version, for instance (the versions are yours):
+#
+#   --build-arg HARNESS_NPM_PACKAGE=@github/copilot@<version>
+#   --build-arg HARNESS_NPM_PACKAGE=opencode-ai@<version>
+#
+# Left empty, nothing of node or npm is in the image: a city with no such
+# program in its image starts and opens, and then cannot run a session (see
+# docs/install.md). The nodejs and npm of the distribution are installed only
+# when the argument is set; a harness that needs a newer node than Ubuntu's
+# needs an image of your own.
+#
 # This file was written without access to docker: it has not been built by its
-# author. The versions and checksums of bd below are those pinned by gc's own
-# CI (.github/scripts/install-bd-archive.sh); the Dolt binary is taken from the
-# official image of the Dolt version that DoltCluster runs.
+# author, with or without the argument. The versions and checksums of bd below
+# are those pinned by gc's own CI (.github/scripts/install-bd-archive.sh); the
+# Dolt binary is taken from the official image of the Dolt version that
+# DoltCluster runs.
 
 ARG GO_VERSION=1.27.4
 ARG DOLT_VERSION=2.6.0
@@ -34,6 +48,7 @@ ARG BD_VERSION=v1.3.4
 ARG BD_SHA256_AMD64=175c26904bde3ff9168d2282ff6b56f17b17f60c22fa5acb3dacc9fb3465303a
 ARG BD_SHA256_ARM64=f4ee6eb3ec79bb2d7eb9d717c73efbcb6fa763cc70f726b4d055b72afdd68ad5
 ARG KUBECTL_VERSION=v1.35.2
+ARG HARNESS_NPM_PACKAGE=
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl git tmux \
@@ -59,11 +74,26 @@ COPY --from=dolt /usr/local/bin/dolt /usr/local/bin/dolt
 COPY --from=gc-builder /out/gc /usr/local/bin/gc
 RUN gc version && dolt version && git --version && tmux -V
 
+# The harness, only when asked for. npm installs it under /usr/local, as root,
+# before the image switches to its unprivileged user.
+RUN set -eu; \
+    if [ -n "${HARNESS_NPM_PACKAGE}" ]; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends nodejs npm; \
+      rm -rf /var/lib/apt/lists/*; \
+      npm install --global --no-fund --no-audit "${HARNESS_NPM_PACKAGE}"; \
+      npm cache clean --force; \
+    fi
+
 # The user's home directory is /gc/home, which is where the operator puts HOME
 # (on the city volume). gc refuses to start its own supervisor when HOME differs
 # from the home directory of the passwd entry; with this entry the check never
 # fires. An image of your own needs the same: see docs/install.md.
 RUN groupadd --gid 10001 gascity \
  && useradd --uid 10001 --gid 10001 --home-dir /gc/home --no-create-home --shell /bin/bash gascity
+# The user is numeric, on purpose: with runAsNonRoot (the operator's default
+# Pod security context) the kubelet cannot tell that a named user is not root,
+# and refuses the container ("image has non-numeric user"). Keep the number
+# when you derive an image, and see podSecurityContext if you change it.
 USER 10001:10001
 WORKDIR /gc
