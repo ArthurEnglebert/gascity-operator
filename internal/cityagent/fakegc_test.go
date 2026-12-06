@@ -43,19 +43,41 @@ func TestMain(m *testing.M) {
 
 func fakeMain(args []string) int {
 	dir := os.Getenv("FAKE_GC_DIR")
-	if dir != "" && len(args) > 0 {
+	role := filepath.Base(os.Args[0])
+	switch role {
+	case "git", "dolt", "bd":
+	default:
+		role = "gc"
+	}
+	if dir != "" {
 		f, err := os.OpenFile(filepath.Join(dir, "calls"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 		if err == nil {
-			fmt.Fprintln(f, strings.Join(args, " "))
+			fmt.Fprintln(f, role+" "+strings.Join(args, " "))
 			f.Close()
 		}
 	}
 	if len(args) == 0 {
 		return 2
 	}
+	switch role {
+	case "git":
+		return fakeGit(args)
+	case "dolt":
+		return fakeDolt(dir, args)
+	case "bd":
+		if os.Getenv("FAKE_BD_FAIL") == "1" {
+			return 1
+		}
+		return 0
+	}
 	switch args[0] {
 	case "supervisor":
 		return fakeSupervisor(dir)
+	case "init":
+		return fakeInit(args)
+	case "register":
+		_ = os.WriteFile(filepath.Join(dir, "registered"), nil, 0o644)
+		return envInt("FAKE_GC_REGISTER_EXIT")
 	case "exit1":
 		return 1
 	case "orphan":
@@ -71,6 +93,80 @@ func fakeMain(args []string) int {
 	case "sleeper":
 		time.Sleep(400 * time.Millisecond)
 		return 0
+	}
+	return 2
+}
+
+// fakeGit knows `config` and `clone`. A clone makes a repository holding a
+// city at its root and another under city/, and fails or hangs on request.
+func fakeGit(args []string) int {
+	for _, a := range args {
+		if a == "clone" {
+			if os.Getenv("FAKE_GIT_HANG") == "1" {
+				time.Sleep(30 * time.Second)
+			}
+			if os.Getenv("FAKE_GIT_FAIL") == "1" {
+				fmt.Fprintln(os.Stderr, "fatal: unable to access 'https://oauth2:s3cr3t-token@git.example.com/team/example-city.git/': The requested URL returned error: 403")
+				return 128
+			}
+			dest := args[len(args)-1]
+			_ = os.MkdirAll(filepath.Join(dest, ".git"), 0o755)
+			_ = os.MkdirAll(filepath.Join(dest, "city"), 0o755)
+			_ = os.WriteFile(filepath.Join(dest, "city.toml"), []byte("[workspace]\n"), 0o644)
+			_ = os.WriteFile(filepath.Join(dest, "city", "city.toml"), []byte("[workspace]\n"), 0o644)
+			return 0
+		}
+	}
+	return 0
+}
+
+func fakeDolt(dir string, args []string) int {
+	// dolt config --global --get K prints the value that --add stored.
+	store := filepath.Join(dir, "dolt-config")
+	last := args[len(args)-1]
+	switch {
+	case contains(args, "--get"):
+		b, err := os.ReadFile(store + "-" + last)
+		if err != nil {
+			return 1
+		}
+		fmt.Print(string(b))
+		return 0
+	case contains(args, "--add"):
+		_ = os.WriteFile(store+"-"+args[len(args)-2], []byte(last+"\n"), 0o644)
+	}
+	return 0
+}
+
+func contains(args []string, want string) bool {
+	for _, a := range args {
+		if a == want {
+			return true
+		}
+	}
+	return false
+}
+
+// fakeInit stands for `gc init --from SRC DEST ...`: it checks that SRC has a
+// city.toml and creates DEST with city.toml and .gc/.
+func fakeInit(args []string) int {
+	for i, a := range args {
+		if a == "--from" && i+2 < len(args) {
+			src, dest := args[i+1], args[i+2]
+			b, err := os.ReadFile(filepath.Join(src, "city.toml"))
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "gc init --from: source has no city.toml")
+				return 1
+			}
+			if os.Getenv("FAKE_GC_INIT_FAIL") == "1" {
+				_ = os.MkdirAll(dest, 0o755)
+				_ = os.WriteFile(filepath.Join(dest, "half-written"), nil, 0o644)
+				return 1
+			}
+			_ = os.MkdirAll(filepath.Join(dest, ".gc"), 0o755)
+			_ = os.WriteFile(filepath.Join(dest, "city.toml"), b, 0o644)
+			return 0
+		}
 	}
 	return 2
 }

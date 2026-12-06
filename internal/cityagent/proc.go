@@ -259,12 +259,10 @@ func ScrubURLs(s string) string {
 }
 
 // describeResult composes a message from a command's outcome, without any of
-// its output.
-func describeResult(name string, res Result) string {
-	switch {
-	case res.TimedOut:
-		return fmt.Sprintf("%s: timed out", name)
-	default:
-		return fmt.Sprintf("%s: exit code %d", name, res.ExitCode)
+// its output, which goes to the container's log.
+func describeResult(name string, res Result, limit time.Duration) string {
+	if res.TimedOut {
+		return fmt.Sprintf("%s timed out after %s", name, limit)
 	}
+	return fmt.Sprintf("%s exited with code %d", name, res.ExitCode)
 }
