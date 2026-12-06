@@ -12,7 +12,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	gascityv1alpha1 "github.com/gastownhall/gascity-operator/api/v1alpha1"
 )
@@ -120,10 +122,13 @@ func doltWinner(ctx context.Context, c client.Client, ns string) (string, error)
 	return Winner(cs), nil
 }
 
-// SetupWithManager registers the reconciler.
+// SetupWithManager registers the reconciler. A change of the object's own
+// status does not wake it: the City writes a timestamp in its status at each
+// pass, and would otherwise reconcile itself in a loop (every 2 s while the
+// store does not answer). It looks again by its own requeue.
 func (r *DoltClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&gascityv1alpha1.DoltCluster{}).
+		For(&gascityv1alpha1.DoltCluster{}, builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		Owns(&appsv1.StatefulSet{}).
 		Owns(&corev1.Service{}).
 		Owns(&networkingv1.NetworkPolicy{}).

@@ -134,8 +134,8 @@ func (c *Config) Validate() error {
 	case SourceGit:
 		u, err := url.Parse(c.GitURL)
 		switch {
-		case err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "":
-			add("--git-url must be an http or https URL")
+		case err != nil || u.Scheme != "https" || u.Host == "":
+			add("--git-url must be an https URL")
 		case u.User != nil:
 			add("--git-url must not carry credentials")
 		}

@@ -640,6 +640,9 @@ func TestCRDDefaultsAndCEL(t *testing.T) {
 	ssh := gitCity(ns, "ssh")
 	ssh.Spec.Source.Git.URL = "git@git.example.com:x.git"
 	refused("an ssh URL", ssh, "spec.source.git.url")
+	plain := gitCity(ns, "plain")
+	plain.Spec.Source.Git.URL = "http://git.example.com/x.git"
+	refused("a plain http URL", plain, "spec.source.git.url")
 	noImage := gitCity(ns, "noimage")
 	noImage.Spec.Supervisor.Image = ""
 	refused("no supervisor image", noImage, "image")

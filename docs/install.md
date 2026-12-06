@@ -14,7 +14,7 @@ the scenario that does it; run it first on a cluster you can break.
   (the `copilot` command for the `copilot` provider, for example): the reference image does not carry it, and
   the city opens without it but its mayor and agents then fail to start. [`images/city/Dockerfile`](../images/city/Dockerfile)
   is a reference.
-- A **city directory in a git repository** reachable over https: a `city.toml` at the root, or in a directory
+- A **city directory in a git repository** reachable over https (plain http is refused): a `city.toml` at the root, or in a directory
   that you give as `path`.
 
 ## 2. Build the images
@@ -57,6 +57,10 @@ on Secrets, Pods or Roles**; it has `bind` on `gascity-supervisor` only, and bin
 supervisor ServiceAccount with a RoleBinding (it cannot create a Role that carries `pods/exec`: RBAC would refuse
 unless it held `pods/exec` itself). The operator's client does not cache Secrets or Pods.
 
+A city Pod starts with an init container that runs **the operator's image** (it copies the city agent out of
+it). If that image is in a private registry, the namespace of every city needs a pull Secret, listed in the
+City's `supervisor.imagePullSecrets`: the init container uses the same list as the supervisor.
+
 ## 4. A Dolt and a city
 
 One of each per namespace.
@@ -91,7 +95,7 @@ spec:
 | `cityName` | the name `gc` knows the city by; default `metadata.name`; immutable |
 | `dolt.clusterRef.name` | a `DoltCluster` of the namespace; empty means the namespace's one |
 | `dolt.database` | the city's database; default the city name with every character a database name cannot hold turned into `_` |
-| `source.git` | `url` (https, no credentials in it), `ref` (a branch or a tag; default `main`), `path`, `credentialsSecretRef` |
+| `source.git` | `url` (https only, no credentials in it), `ref` (a branch or a tag; default `main`), `path`, `credentialsSecretRef` |
 | `source.existing: {}` | adopt a city directory already on the volume (`/gc/cities/<cityName>`, with `city.toml` and `.gc/`); never touched |
 | `supervisor.image` | required |
 | `supervisor.env`, `envFrom` | copied as they are |

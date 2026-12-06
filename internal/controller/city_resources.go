@@ -280,8 +280,9 @@ func CityStatefulSet(c *gascityv1alpha1.City, dolt DoltTarget, agentImage string
 					Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
 				},
 				// Liveness never looks at the store, and stays 200 while the
-				// city is seeded: three minutes of silence from gc are needed
-				// before the kubelet restarts the container.
+				// city is seeded. The kubelet restarts the container after 18
+				// failures at 10 s, which the agent starts to give once gc has
+				// been silent for 60 s: about four minutes in all.
 				LivenessProbe: &corev1.Probe{
 					ProbeHandler:     corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/healthz", Port: intstr.FromString(AgentPortNm)}},
 					PeriodSeconds:    10,

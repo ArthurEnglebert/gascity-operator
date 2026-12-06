@@ -51,8 +51,8 @@ type CityDolt struct {
 type GitSource struct {
 	// URL of the repository, https only. A URL that carries credentials is
 	// refused: use credentialsSecretRef.
-	// +kubebuilder:validation:Pattern=`^https?://[^\s]+$`
-	// +kubebuilder:validation:XValidation:rule="!self.matches('^https?://[^/]*@')",message="the URL must not carry credentials; use credentialsSecretRef"
+	// +kubebuilder:validation:Pattern=`^https://[^\s]+$`
+	// +kubebuilder:validation:XValidation:rule="!self.matches('^https://[^/]*@')",message="the URL must not carry credentials; use credentialsSecretRef"
 	URL string `json:"url"`
 
 	// Ref is a branch or a tag (git clone --branch). A commit is not accepted.

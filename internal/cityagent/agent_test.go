@@ -469,6 +469,7 @@ func TestConfigValidate(t *testing.T) {
 	cases := map[string]func(*Config){
 		"credentials in the URL": func(c *Config) { c.GitURL = "https://user:token@git.example.com/x.git" },
 		"ssh url":                func(c *Config) { c.GitURL = "git@git.example.com:x.git" },
+		"plain http":             func(c *Config) { c.GitURL = "http://git.example.com/x.git" },
 		"path escape":            func(c *Config) { c.GitPath = "../x" },
 		"name and dir differ":    func(c *Config) { c.CityDir = "/gc/cities/other" },
 		"bad source":             func(c *Config) { c.Source = "svn" },
