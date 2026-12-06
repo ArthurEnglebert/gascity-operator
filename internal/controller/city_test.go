@@ -650,6 +650,15 @@ func TestCRDDefaultsAndCEL(t *testing.T) {
 	provider.Spec.Sessions.Provider = "Docker"
 	refused("an unknown provider", provider, "provider")
 
+	// The name of the object is bounded, because everything is named after it.
+	for _, bad := range []string{strings.Repeat("a", 53), "team.city", "1city", "City", "trailing-"} {
+		refused("a City named "+bad, gitCity(ns, bad), "the name of a City")
+	}
+	okName := gitCity(ns, strings.Repeat("a", 52))
+	if err := k8s.Create(ctx, okName); err != nil {
+		t.Errorf("a City named with 52 characters was refused: %v", err)
+	}
+
 	// Immutability.
 	named := gitCity(ns, "named")
 	named.Spec.CityName = "first"
@@ -679,6 +688,22 @@ func TestCRDDefaultsAndCEL(t *testing.T) {
 	img.Spec.Supervisor.Image = "registry.example.com/gascity-city:next"
 	if err := k8s.Update(ctx, img); err != nil {
 		t.Fatalf("image change refused: %v", err)
+	}
+}
+
+func TestDoltClusterNameIsBounded(t *testing.T) {
+	ns := newNamespace(t)
+	ctx := context.Background()
+	for _, bad := range []string{strings.Repeat("a", 48), "team.dolt", "1dolt"} {
+		dc := &gascityv1alpha1.DoltCluster{ObjectMeta: metav1.ObjectMeta{Name: bad, Namespace: ns}}
+		err := k8s.Create(ctx, dc)
+		if err == nil || !strings.Contains(err.Error(), "the name of a DoltCluster") {
+			t.Errorf("a DoltCluster named %q: %v", bad, err)
+		}
+	}
+	ok := &gascityv1alpha1.DoltCluster{ObjectMeta: metav1.ObjectMeta{Name: strings.Repeat("a", 47), Namespace: ns}}
+	if err := k8s.Create(ctx, ok); err != nil {
+		t.Errorf("a DoltCluster named with 47 characters was refused: %v", err)
 	}
 }
 

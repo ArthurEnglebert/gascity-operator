@@ -30,8 +30,13 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: 'City is one Gas City: a supervisor Pod with a volume, seeded
-          once.'
+        description: |-
+          City is one Gas City: a supervisor Pod with a volume, seeded once.
+
+          Every object the operator creates is named after metadata.name (the
+          StatefulSet and the Service, the Pod name-0), so the name must be a DNS-1035
+          label (a Service name) of at most 52 characters (the controller-revision-hash
+          label of the Pod is name plus a hash and must stay within 63).
         properties:
           apiVersion:
             description: |-
@@ -959,6 +964,10 @@ spec:
                 type: integer
             type: object
         type: object
+        x-kubernetes-validations:
+        - message: the name of a City must be a DNS label that starts with a letter,
+            with at most 52 characters (no dot, no capital)
+          rule: self.metadata.name.size() <= 52 && self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')
     served: true
     storage: true
     subresources:

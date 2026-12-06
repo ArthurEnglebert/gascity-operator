@@ -250,7 +250,13 @@ type CityStatus struct {
 }
 
 // City is one Gas City: a supervisor Pod with a volume, seeded once.
+//
+// Every object the operator creates is named after metadata.name (the
+// StatefulSet and the Service, the Pod name-0), so the name must be a DNS-1035
+// label (a Service name) of at most 52 characters (the controller-revision-hash
+// label of the Pod is name plus a hash and must stay within 63).
 // +kubebuilder:object:root=true
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 52 && self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')",message="the name of a City must be a DNS label that starts with a letter, with at most 52 characters (no dot, no capital)"
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`

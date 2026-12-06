@@ -97,7 +97,11 @@ type DoltClusterStatus struct {
 }
 
 // DoltCluster is a managed Dolt server for the cities of one namespace.
+//
+// The StatefulSet and the Service are named name-dolt, so the name must be a
+// DNS-1035 label of at most 47 characters (name-dolt within 52, see City).
 // +kubebuilder:object:root=true
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.size() <= 47 && self.metadata.name.matches('^[a-z]([-a-z0-9]*[a-z0-9])?$')",message="the name of a DoltCluster must be a DNS label that starts with a letter, with at most 47 characters (no dot, no capital)"
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,shortName=dolt
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`

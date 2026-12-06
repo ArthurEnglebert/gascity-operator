@@ -102,6 +102,11 @@ spec:
 
 `source` and `cityName` cannot change after creation: the directory is seeded once.
 
+**Names.** Everything the operator creates is named after the object (`<city>`, `<city>-0`, `<dolt>-dolt`), so
+the API refuses a `City` whose name is not a DNS label starting with a letter (no dot, no capital, no leading digit)
+or is longer than 52 characters, and a `DoltCluster` longer than 47. A longer name would pass the API but leave a
+StatefulSet that can never create its Pod, with nothing to read in the status.
+
 **What the seed does.** On the first start, the agent clones the repository (`git clone --depth 1 --branch <ref>`),
 and `gc init --from <clone>/<path> /gc/cities/<name> --no-start --skip-provider-readiness --beads-target external
 --beads-transport direct --dolt-host <the Dolt Service> --dolt-port 3307 --dolt-database <db>` builds the city
