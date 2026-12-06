@@ -26,7 +26,7 @@ type DoltClusterReconciler struct {
 	OperatorNamespace string
 }
 
-// +kubebuilder:rbac:groups=gascity.com,resources=doltclusters,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=gascity.com,resources=doltclusters,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gascity.com,resources=doltclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete

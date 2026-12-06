@@ -38,7 +38,7 @@ type CityReconciler struct {
 // appears below, and the role file generated from these markers is checked by
 // a test.
 //
-// +kubebuilder:rbac:groups=gascity.com,resources=cities,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=gascity.com,resources=cities,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gascity.com,resources=cities/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=gascity.com,resources=cities/finalizers;doltclusters/finalizers,verbs=update
 // +kubebuilder:rbac:groups=gascity.com,resources=doltclusters,verbs=get;list;watch
