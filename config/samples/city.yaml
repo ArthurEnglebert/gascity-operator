@@ -1,0 +1,10 @@
+apiVersion: gascity.com/v1alpha1
+kind: City
+metadata:
+  name: example-city
+spec:
+  source:
+    git:
+      url: https://git.example.com/team/example-city.git
+  supervisor:
+    image: registry.example.com/gascity-city:latest

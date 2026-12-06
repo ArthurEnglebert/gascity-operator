@@ -1,0 +1,6 @@
+# kubectl apply -k config/default
+# or, without kustomize: kubectl apply -f dist/install.yaml
+resources:
+  - ../crd
+  - ../rbac
+  - ../manager

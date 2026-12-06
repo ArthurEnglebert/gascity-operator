@@ -1,0 +1,4 @@
+# Generated CRDs: `make manifests` (controller-gen).
+resources:
+  - bases/gascity.com_cities.yaml
+  - bases/gascity.com_doltclusters.yaml
