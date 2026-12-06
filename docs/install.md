@@ -10,7 +10,9 @@ the scenario that does it; run it first on a cluster you can break.
 - `kubectl`, and the right to install CRDs and a ClusterRole.
 - A storage class that gives ReadWriteOnce volumes (two: one for Dolt, one for the city).
 - A **city image**: any image that holds `gc`, `bd`, `dolt` (2.6.0 or newer for `gc` `main`), `git` (2.31 or
-  newer if you pass the forge credentials by variables) and `tmux`. [`images/city/Dockerfile`](../images/city/Dockerfile)
+  newer if you pass the forge credentials by variables) and `tmux`, **and the program of your model provider**
+  (the `copilot` command for the `copilot` provider, for example): the reference image does not carry it, and
+  the city opens without it but its mayor and agents then fail to start. [`images/city/Dockerfile`](../images/city/Dockerfile)
   is a reference.
 - A **city directory in a git repository** reachable over https: a `city.toml` at the root, or in a directory
   that you give as `path`.

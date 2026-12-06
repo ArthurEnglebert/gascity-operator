@@ -10,6 +10,29 @@ provider. Two credentials are involved and they are different:
 All names below are examples: `git.example.com`, `model-token`, `forge-basic-auth`. Nothing in the operator
 fixes a name. This example was written from the code of `gc` and of the operator; it has not been run.
 
+## 0. The image must carry the provider's program
+
+`provider = "copilot"` makes `gc` start the command `copilot` for the mayor and every agent
+(`internal/worker/builtin/profiles.go`, the `copilot` profile: `Command: "copilot"`). The reference image
+(`images/city/Dockerfile`) holds `gc`, `bd`, `dolt`, `git`, `tmux` and `kubectl`, **not that program**. The seed
+passes `--skip-provider-readiness`, so the city will open and report `Ready` without it, and then its mayor and
+agents will fail to start. Build a city image that adds it, on top of the reference one:
+
+```dockerfile
+# Not built by its author. How the provider's program is installed, and what it needs to run (a Node.js of a
+# given version, for instance), is the provider's own documentation: replace the RUN line accordingly.
+ARG BASE=registry.example.com/gascity-city:dev
+FROM ${BASE}
+USER root
+RUN echo "install the copilot program here, as its documentation says" >&2 && false
+RUN copilot --version
+USER 10001:10001
+```
+
+(The first `RUN` fails on purpose until you replace it; the second makes the build fail if `copilot` is not on the
+`PATH` afterwards.) Use that image as `supervisor.image` below. With `sessions.provider: K8s`, the session Pods
+use `sessions.k8s.image`, which defaults to `supervisor.image`: it needs the program too.
+
 ## 1. The Secrets, created by you
 
 The operator never creates or reads them.
@@ -58,7 +81,7 @@ spec:
       ref: main
       credentialsSecretRef: {name: forge-basic-auth}      # the seed's clone
   supervisor:
-    image: registry.example.com/gascity-city:dev           # built from images/city/Dockerfile, see install.md
+    image: registry.example.com/gascity-city:dev           # the image of section 0
     env:
       # The model token, from the Secret, never from the operator.
       - name: COPILOT_GITHUB_TOKEN

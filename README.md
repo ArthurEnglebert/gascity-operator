@@ -111,6 +111,8 @@ These are left out of stage 1 on purpose; they depend on changes in `gc` or on s
   In short: the Pod, the probes and the seed work with both; the `[session.k8s] secret_env` and `secret_mounts`
   keys of `city.toml`, which pass Secrets to the Pods of sessions, exist only in `main`; `gc` of `main` wants
   Dolt 2.6.0 or more on the `PATH` of the city image.
+- **The reference city image has no model provider's program** (no `copilot`, no `claude`): add yours on top of it,
+  or the city opens and its mayor and agents fail to start. See `docs/examples/copilot-city.md`.
 - **A Pod that never becomes ready can block a rollout.** A StatefulSet replaces its Pod only when the previous
   one is ready. If a city does not open, fix the cause and delete the Pod by hand.
 - **Scaling the Dolt to zero is an operating gesture, and the operator leaves it alone**: `replicas`, the volume
