@@ -46,7 +46,8 @@ const (
 	errSeed     = "seed"
 	errRegister = "register"
 	errGC       = "gc"
-	errCity     = "city" // gc lists the city but cannot open it
+	errCity     = "city"    // gc lists the city but cannot open it
+	errForeign  = "foreign" // a gc supervisor run that is not the agent's holds the place
 )
 
 // registrationDropPolls is how many consecutive polls may miss the city on
@@ -55,11 +56,13 @@ const registrationDropPolls = 3
 
 // Agent is the city agent.
 type Agent struct {
-	cfg   Config
-	steps Steps
-	procs *Procs
-	gc    *gcAPI
-	logf  func(format string, args ...any)
+	cfg      Config
+	steps    Steps
+	procs    *Procs
+	table    ProcTable
+	killWait time.Duration // how long a SIGKILLed foreign supervisor may take to be gone
+	gc       *gcAPI
+	logf     func(format string, args ...any)
 
 	// Injectable for tests.
 	now   func() time.Time
@@ -69,14 +72,16 @@ type Agent struct {
 	mu       sync.Mutex
 	state    agentstate.State
 	errSrc   string
-	sup      *Proc     // the live gc process, nil between restarts
-	supSince time.Time // when sup was started
-	lastOK   time.Time // when gc last answered /health
+	sup      *Proc           // the live gc process, nil between restarts
+	supSince time.Time       // when sup was started
+	supRun   context.Context // done when sup exits or is being stopped; what gc register runs under
+	lastOK   time.Time       // when gc last answered /health
 
 	// Used only by the poll goroutine.
 	everListed bool
 	missing    int
 	regBusy    atomic.Bool
+	regWG      sync.WaitGroup // the gc register in flight, if any
 
 	storeDials atomic.Int64 // counted for tests
 }
@@ -84,13 +89,15 @@ type Agent struct {
 // New returns an agent. steps may be NopSteps.
 func New(cfg Config, steps Steps) *Agent {
 	return &Agent{
-		cfg:   cfg,
-		steps: steps,
-		procs: NewProcs(),
-		gc:    newGCAPI(cfg.SupervisorAddr),
-		logf:  log.New(os.Stderr, "city-agent: ", log.LstdFlags|log.LUTC).Printf,
-		now:   time.Now,
-		after: time.After,
+		cfg:      cfg,
+		steps:    steps,
+		procs:    NewProcs(),
+		table:    newProcFS(),
+		killWait: foreignKillWait,
+		gc:       newGCAPI(cfg.SupervisorAddr),
+		logf:     log.New(os.Stderr, "city-agent: ", log.LstdFlags|log.LUTC).Printf,
+		now:      time.Now,
+		after:    time.After,
 		dial: func(ctx context.Context, addr string) error {
 			d := net.Dialer{Timeout: 2 * time.Second}
 			c, err := d.DialContext(ctx, "tcp", addr)
@@ -288,6 +295,11 @@ func (a *Agent) poll(ctx context.Context) {
 	a.mu.Lock()
 	a.lastOK = a.now()
 	a.mu.Unlock()
+	// The child answers, so it holds the place: whatever was said about a
+	// foreign supervisor (notably "does not stop", left by the reclaim that
+	// came just before this child started) is over. reclaim only runs while the
+	// child is not running, so nothing else would take that message away.
+	a.clearErr(errForeign)
 	a.update(func(s *agentstate.State) {
 		if version != "" {
 			s.GCVersion = version
@@ -311,8 +323,8 @@ func (a *Agent) poll(ctx context.Context) {
 		a.clearErr(errRegister)
 	} else {
 		a.missing++
-		if (!a.everListed || a.missing >= registrationDropPolls) && a.regBusy.CompareAndSwap(false, true) {
-			go a.register(ctx)
+		if !a.everListed || a.missing >= registrationDropPolls {
+			a.startRegister()
 		}
 	}
 	open := false
@@ -351,6 +363,29 @@ func (a *Agent) publishCityError(failing bool, raw string) {
 	if !same {
 		a.setErr(errCity, msg)
 	}
+}
+
+// startRegister starts a gc register unless one is in flight or gc is not
+// running. gc register starts a supervisor of its own, detached, when it finds
+// none, so it must never run, or go on running, without the agent's child:
+// it runs under the context of that child's run, which is cancelled as soon
+// as the child exits or is being stopped. The check and the WaitGroup's Add are
+// made under the lock that superviseGC takes to mark the child gone, so that
+// its Wait never misses a register that was just started.
+func (a *Agent) startRegister() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.sup == nil || a.supRun == nil || a.supRun.Err() != nil {
+		return
+	}
+	if !a.regBusy.CompareAndSwap(false, true) {
+		return
+	}
+	a.regWG.Add(1)
+	go func(ctx context.Context) {
+		defer a.regWG.Done()
+		a.register(ctx)
+	}(a.supRun)
 }
 
 // register runs one attempt, then waits RetryInterval before another may

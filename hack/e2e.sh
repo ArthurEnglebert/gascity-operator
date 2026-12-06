@@ -142,6 +142,34 @@ city_condition() { # TYPE -> status
 store_reachable_is() { [ "$(city_condition StoreReachable)" = "$1" ]; }
 supervisor_restarts_above() { [ "$(jp_city '{.status.supervisorRestarts}')" -gt "$1" ]; }
 
+# state_field NAME: a number of the agent's /state document, read through the API server (no curl in the Pod,
+# no port-forward: the one of step 5 is gone with the Pod of step 6).
+state_field() {
+  kubectl get --raw "/api/v1/namespaces/$NS/pods/$CITY-0:8080/proxy/state" | sed -n "s/.*\"$1\":\([0-9][0-9]*\).*/\1/p"
+}
+
+# pod_supervisors prints "COUNT PID PPID" of the processes whose command line is `gc supervisor run`, whether gc
+# was started by name (the agent's child) or by its path (the one gc forks itself). The word is built apart so
+# that the sh running this script does not match itself.
+pod_supervisors() {
+  k exec "$CITY-0" -c gc -- sh -c 'S=supervisor; n=0; pid=0; ppid=0
+for p in /proc/[0-9]*; do
+  case "$(tr "\0" " " < "$p/cmdline" 2>/dev/null)" in
+    "gc $S run "*|*"/gc $S run "*)
+      n=$((n + 1)); pid="${p#/proc/}"
+      while read -r key value; do [ "$key" = "PPid:" ] && ppid="$value"; done < "$p/status";;
+  esac
+done
+echo "$n $pid $ppid"'
+}
+
+supervisor_is_the_agents_child() {
+  local count pid ppid reported
+  read -r count pid ppid <<<"$(pod_supervisors)"
+  reported="$(state_field supervisorPid)"
+  [ "$count" = 1 ] && [ "$ppid" = 1 ] && [ -n "$reported" ] && [ "$pid" = "$reported" ]
+}
+
 pod_restart_count() { k get pod "$CITY-0" -o 'jsonpath={.status.containerStatuses[?(@.name=="gc")].restartCount}'; }
 pod_uid() { k get pod "$CITY-0" -o 'jsonpath={.metadata.uid}'; }
 
@@ -288,7 +316,7 @@ if [ "$DRY" = 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
-step "7. kill gc inside the Pod" "the agent restarts gc in the same Pod: status.supervisorRestarts goes up (1 seen), the container's restartCount does not"
+step "7. kill gc inside the Pod" "the agent restarts gc in the same Pod: status.supervisorRestarts goes up (1 seen), the container's restartCount does not, and the Pod ends with ONE gc supervisor run, the agent's own child (parent PID 1, and the PID the agent reports on /state)"
 if [ "$DRY" = 0 ]; then
   RESTARTS_BEFORE="$(pod_restart_count)"
   SUP_BEFORE="$(jp_city '{.status.supervisorRestarts}')"; SUP_BEFORE="${SUP_BEFORE:-0}"
@@ -300,6 +328,11 @@ run kubectl -n "$NS" wait --for=condition=Ready "city/$CITY" --timeout="$TIMEOUT
 if [ "$DRY" = 0 ]; then
   [ "$(pod_restart_count)" = "$RESTARTS_BEFORE" ] || fail "the container was restarted by the kubelet (restartCount changed)" "kubectl -n $NS describe pod $CITY-0"
 fi
+# Only one gc supervisor run, and it is the agent's child. A gc register that ran while gc was stopping can
+# start a second one, detached, which the agent must stop; such a one also has the PID 1 as its parent (it was
+# adopted), so the parent is not enough: the agent reports the PID of the child it waits for on /state
+# (supervisorPid), and that is the PID that must be found.
+until_true "the Pod has one gc supervisor run, and it is the agent's child" 120 supervisor_is_the_agents_child
 
 # ---------------------------------------------------------------------------
 step "8. take Dolt away" "StoreReachable goes False in under 75 s, and the city's Pod is NOT restarted (same uid, same restartCount); Ready stays True meanwhile (the city still answers: that is gc's behavior); StoreReachable is True again less than a minute after Dolt returns"
