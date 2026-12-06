@@ -35,8 +35,14 @@ type State struct {
 	Registered bool `json:"registered"`
 	// SupervisorRunning is true when the gc supervisor process is alive.
 	SupervisorRunning bool `json:"supervisorRunning"`
-	// SupervisorRestarts counts how many times the agent restarted gc.
+	// SupervisorRestarts counts how many times the agent started gc again after
+	// it exited. A start that fails only because another gc supervisor run holds
+	// the place is not a restart.
 	SupervisorRestarts int32 `json:"supervisorRestarts"`
+	// SupervisorPID is the PID of the gc supervisor run the agent started and
+	// waits for, 0 when none runs. It tells that child from any other gc
+	// supervisor run of the Pod, which the agent stops.
+	SupervisorPID int32 `json:"supervisorPid,omitempty"`
 	// CityOpen is true when the city's route answers 200.
 	CityOpen bool `json:"cityOpen"`
 	// LastError is the last error, in words the agent composed (and, for a city
