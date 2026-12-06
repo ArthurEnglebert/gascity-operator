@@ -1,4 +1,5 @@
-# Reference image of a city: gc, bd, dolt, git and tmux, for the Pod that the
+# Reference image of a city: gc, bd, dolt, git, tmux and the small tools gc
+# refuses to start without (jq, lsof, pgrep, flock), for the Pod that the
 # operator creates for a City. Any image with the same programs will do; this
 # one is the one the end-to-end script uses.
 #
@@ -51,7 +52,7 @@ ARG KUBECTL_VERSION=v1.35.2
 ARG HARNESS_NPM_PACKAGE=
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl git tmux \
+ && apt-get install -y --no-install-recommends ca-certificates curl git tmux jq lsof procps util-linux \
  && rm -rf /var/lib/apt/lists/*
 
 # bd, from the release archive, checked against the pinned checksum.
@@ -72,7 +73,7 @@ RUN set -eu; \
 
 COPY --from=dolt /usr/local/bin/dolt /usr/local/bin/dolt
 COPY --from=gc-builder /out/gc /usr/local/bin/gc
-RUN gc version && dolt version && git --version && tmux -V
+RUN gc version && dolt version && git --version && tmux -V && jq --version && command -v lsof pgrep flock
 
 # The harness, only when asked for. npm installs it under /usr/local, as root,
 # before the image switches to its unprivileged user.
