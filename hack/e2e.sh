@@ -2,9 +2,10 @@
 # End-to-end script for a real cluster: install the operator, open a city,
 # break things on purpose, check the city comes back, remove everything.
 #
-# Nothing here has been run by its author: the environment that wrote it has no
-# cluster. Every step says what you should see; a step that does not show it
-# stops the script and prints what to look at.
+# The steps were first played by hand on a real k3s cluster (the times quoted
+# below are the ones seen there); the script as a whole has never been run, and
+# neither has the optional "agent in a Pod" step. Every step says what you should
+# see; a step that does not show it stops the script and prints what to look at.
 #
 # Usage:
 #   CITY_IMAGE=registry.example.com/gascity-city:dev \
@@ -23,12 +24,26 @@
 #                     beforehand, when the repository is private.
 #   MODEL_SECRET      name of a Secret in $NS that you created beforehand; it is passed
 #                     whole with envFrom (the model provider's token, for example).
+#   IMAGE_PULL_SECRET name of a kubernetes.io/dockerconfigjson Secret for a private
+#                     registry. Create it beforehand in BOTH namespaces, gascity-system
+#                     and $NS (create the namespaces first; the script accepts them
+#                     already there). It is put on the operator's Deployment, on the
+#                     City's supervisor.imagePullSecrets (which the init container uses
+#                     too), and left to default for the session Pods: the step 5b checks
+#                     that the account of the sessions then carries it.
+#   AGENT_POD         optional. The name of an agent template of the city (declared in
+#                     its city.toml, with its provider declared too: [providers.x]
+#                     base = "builtin:x") whose sessions must run as Pods. Sets
+#                     sessions.remoteMatch to that name (a session goes to a Pod when
+#                     its name contains it) and adds step 5b, which starts one session
+#                     and waits for its Pod. Unset: the step is skipped.
 #   NS                namespace of the test (default: gascity-e2e).
 #   USE_GC_HOME=1     known fallback if the first run fails on HOME: remove HOME from the
 #                     city's StatefulSet and set GC_HOME=/gc/home/.gc instead. This edits
 #                     an object the operator owns; it only holds while the City spec is
 #                     not changed. See docs/install.md.
-#   TIMEOUT           how long to wait for a city to open (default: 10m).
+#   TIMEOUT           how long to wait for a city to open (default: 10m; about 2 minutes
+#                     were needed).
 #
 # Options:
 #   --dry-run         print the commands, run nothing (kubectl is not even called).
@@ -45,7 +60,7 @@ for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY=1 ;;
     --keep) KEEP=1 ;;
-    -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
+    -h|--help) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 0 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -54,6 +69,8 @@ NS="${NS:-gascity-e2e}"
 REF="${REF:-main}"
 PATH_IN_REPO="${PATH_IN_REPO:-}"
 TIMEOUT="${TIMEOUT:-10m}"
+IMAGE_PULL_SECRET="${IMAGE_PULL_SECRET:-}"
+AGENT_POD="${AGENT_POD:-}"
 CITY="example-city"
 DOLT="main"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -135,14 +152,33 @@ run kubectl version --output=yaml
 
 # ---------------------------------------------------------------------------
 step "1. install the operator" "the Deployment rolled out; two CRDs; the ClusterRole gascity-supervisor"
+if [ -n "$IMAGE_PULL_SECRET" ]; then
+  # The Secret has to exist before the Deployment pulls its image, so the namespace is made first
+  # (the installation applies it again without harm).
+  runsh "kubectl create namespace gascity-system --dry-run=client -o yaml | kubectl apply -f -"
+  if [ "$DRY" = 0 ] && ! kubectl -n gascity-system get secret "$IMAGE_PULL_SECRET" >/dev/null 2>&1; then
+    fail "the Secret $IMAGE_PULL_SECRET does not exist in gascity-system" \
+      "kubectl -n gascity-system create secret docker-registry $IMAGE_PULL_SECRET --docker-server=... --docker-username=... --docker-password=..."
+  fi
+fi
 runsh "sed 's#gascity-operator:dev#${OPERATOR_IMAGE}#g' '${HERE}/dist/install.yaml' | kubectl apply -f -"
+if [ -n "$IMAGE_PULL_SECRET" ]; then
+  # The Pod of the operator pulls with it (its Deployment is part of the installation, so it is patched
+  # after the apply; the first Pod waits in ImagePullBackOff until then).
+  run kubectl -n gascity-system patch deployment gascity-operator --type=merge \
+    -p "{\"spec\":{\"template\":{\"spec\":{\"imagePullSecrets\":[{\"name\":\"${IMAGE_PULL_SECRET}\"}]}}}}"
+fi
 run kubectl -n gascity-system rollout status deployment/gascity-operator --timeout=180s
 run kubectl get crd cities.gascity.com doltclusters.gascity.com
 run kubectl get clusterrole gascity-supervisor
 
 # ---------------------------------------------------------------------------
-step "2. a namespace, and a Dolt" "DoltCluster $DOLT with phase Ready (a Pod dolt on its own volume)"
-run kubectl create namespace "$NS"
+step "2. a namespace, and a Dolt" "DoltCluster $DOLT Ready (a Pod $DOLT-dolt-0 on its own volume, the image pulled with the Secret when there is one)"
+runsh "kubectl create namespace '$NS' --dry-run=client -o yaml | kubectl apply -f -"
+if [ -n "$IMAGE_PULL_SECRET" ] && [ "$DRY" = 0 ] && ! k get secret "$IMAGE_PULL_SECRET" >/dev/null 2>&1; then
+  fail "the Secret $IMAGE_PULL_SECRET does not exist in $NS" \
+    "kubectl -n $NS create secret docker-registry $IMAGE_PULL_SECRET --docker-server=... --docker-username=... --docker-password=..."
+fi
 runsh "kubectl -n '$NS' apply -f - <<'YAML'
 apiVersion: gascity.com/v1alpha1
 kind: DoltCluster
@@ -154,7 +190,7 @@ run kubectl -n "$NS" wait --for=condition=Ready "doltcluster/$DOLT" --timeout=5m
 run kubectl -n "$NS" get doltcluster "$DOLT"
 
 # ---------------------------------------------------------------------------
-step "3. a city" "City $CITY with phase Ready after a few minutes: Seeding, then Starting, then Ready"
+step "3. a city" "City $CITY with phase Ready after about 2 minutes (119 s seen): Seeding, then Starting, then Ready"
 CITY_LINES=(
   "apiVersion: gascity.com/v1alpha1"
   "kind: City"
@@ -169,7 +205,10 @@ CITY_LINES=(
 [ -n "$PATH_IN_REPO" ] && CITY_LINES+=("      path: ${PATH_IN_REPO}")
 [ -n "${GIT_CREDENTIALS_SECRET:-}" ] && CITY_LINES+=("      credentialsSecretRef: {name: ${GIT_CREDENTIALS_SECRET}}")
 CITY_LINES+=("  supervisor:" "    image: ${CITY_IMAGE}")
+[ -n "$IMAGE_PULL_SECRET" ] && CITY_LINES+=("    imagePullSecrets: [{name: ${IMAGE_PULL_SECRET}}]")
 [ -n "${MODEL_SECRET:-}" ] && CITY_LINES+=("    envFrom:" "      - secretRef: {name: ${MODEL_SECRET}}")
+# sessions.k8s.imagePullSecrets is left empty on purpose: it defaults to the supervisor's.
+[ -n "$AGENT_POD" ] && CITY_LINES+=("  sessions:" "    provider: Hybrid" "    remoteMatch: ${AGENT_POD}")
 CITY_YAML="$(printf '%s\n' "${CITY_LINES[@]}")"
 say "+ kubectl -n $NS apply -f - <<EOF"
 say "$CITY_YAML"
@@ -213,7 +252,30 @@ if [ "$DRY" = 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
-step "6. delete the Pod" "the Pod comes back on the same volume and the city opens again WITHOUT seeding again (the log says: already seeded)"
+if [ -n "$AGENT_POD" ]; then
+  step "5b. an agent in a Pod" "within 2 minutes a Pod labelled app=gc-agent is Running (about 30 s seen), run by the account $CITY-agent; with IMAGE_PULL_SECRET, that account and the Pod list the Secret"
+  # The Pods of sessions are created by gc, in the namespace of the city, with the label app=gc-agent.
+  # The session name is new each time, so a start held back by earlier failures does not apply.
+  run kubectl -n "$NS" exec "$CITY-0" -c gc -- gc --city "/gc/cities/$CITY" session new "$AGENT_POD" --no-attach --wait-timeout 120s
+  agent_pod_running() { [ -n "$(k get pods -l app=gc-agent --field-selector=status.phase=Running -o name)" ]; }
+  until_true "an agent Pod is Running" 180 agent_pod_running
+  if [ "$DRY" = 0 ]; then
+    [ "$(k get pods -l app=gc-agent -o 'jsonpath={.items[0].spec.serviceAccountName}')" = "$CITY-agent" ] \
+      || fail "the agent Pod does not run as $CITY-agent" "kubectl -n $NS get pods -l app=gc-agent -o yaml"
+    if [ -n "$IMAGE_PULL_SECRET" ]; then
+      k get serviceaccount "$CITY-agent" -o 'jsonpath={.imagePullSecrets[*].name}' | grep -qw "$IMAGE_PULL_SECRET" \
+        || fail "the account $CITY-agent does not list $IMAGE_PULL_SECRET" "kubectl -n $NS get serviceaccount $CITY-agent -o yaml"
+      k get pods -l app=gc-agent -o 'jsonpath={.items[0].spec.imagePullSecrets[*].name}' | grep -qw "$IMAGE_PULL_SECRET" \
+        || fail "the agent Pod does not list $IMAGE_PULL_SECRET" "kubectl -n $NS get pods -l app=gc-agent -o yaml"
+    fi
+  fi
+else
+  say ""
+  say "== 5b. an agent in a Pod: skipped (set AGENT_POD to an agent template of the city to run it)"
+fi
+
+# ---------------------------------------------------------------------------
+step "6. delete the Pod" "the Pod comes back on the same volume and the city opens again WITHOUT seeding again (the log says: already seeded), in about 2 minutes (121 s seen)"
 if [ "$DRY" = 0 ]; then OLD_UID="$(pod_uid)"; fi
 run kubectl -n "$NS" delete pod "$CITY-0" --wait=true
 until_true "a new Pod is created" 300 bash -c "[ \"\$(kubectl -n $NS get pod $CITY-0 -o 'jsonpath={.metadata.uid}')\" != '${OLD_UID:-}' ]"
@@ -226,7 +288,7 @@ if [ "$DRY" = 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
-step "7. kill gc inside the Pod" "the agent restarts gc: status.supervisorRestarts goes up, the Pod's restartCount does not"
+step "7. kill gc inside the Pod" "the agent restarts gc in the same Pod: status.supervisorRestarts goes up (1 seen), the container's restartCount does not"
 if [ "$DRY" = 0 ]; then
   RESTARTS_BEFORE="$(pod_restart_count)"
   SUP_BEFORE="$(jp_city '{.status.supervisorRestarts}')"; SUP_BEFORE="${SUP_BEFORE:-0}"
@@ -240,10 +302,11 @@ if [ "$DRY" = 0 ]; then
 fi
 
 # ---------------------------------------------------------------------------
-step "8. take Dolt away" "StoreReachable goes False, and the city's Pod is NOT restarted (same uid, same restartCount)"
+step "8. take Dolt away" "StoreReachable goes False in under 75 s, and the city's Pod is NOT restarted (same uid, same restartCount); Ready stays True meanwhile (the city still answers: that is gc's behavior); StoreReachable is True again less than a minute after Dolt returns"
 if [ "$DRY" = 0 ]; then POD_UID_BEFORE="$(pod_uid)"; RESTARTS_BEFORE="$(pod_restart_count)"; fi
 run kubectl -n "$NS" scale "statefulset/$DOLT-dolt" --replicas=0
 until_true "StoreReachable is False" 180 store_reachable_is False
+say "   Ready while Dolt is down (True is expected): $( [ "$DRY" = 0 ] && city_condition Ready )"
 sleep 30
 if [ "$DRY" = 0 ]; then
   [ "$(pod_uid)" = "$POD_UID_BEFORE" ] || fail "the city's Pod was replaced while Dolt was down"
