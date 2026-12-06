@@ -271,8 +271,8 @@ it, the Pod was active in 31 seconds. `copilot` is not concerned.
 
 **`USE_GC_HOME`.** Stage 1 puts `HOME` on the volume and leaves `GC_HOME` unset (it defaults to `$HOME/.gc`, so
 the registry persists, and the supervisor's lock and socket stay in an `emptyDir`). That choice, rather than the
-usual `GC_HOME` on the volume with the image's own `HOME`, has not been played on a cluster. The known fallback,
-if it fails on `HOME`: `hack/e2e.sh` with `USE_GC_HOME=1` removes `HOME` from the StatefulSet and sets
+usual `GC_HOME` on the volume with the image's own `HOME`, held through the whole of `hack/e2e.sh` with `gc`
+`main`. The fallback, should another `gc` fail on `HOME`: `hack/e2e.sh` with `USE_GC_HOME=1` removes `HOME` from the StatefulSet and sets
 `GC_HOME=/gc/home/.gc`, by editing an object the operator owns (the operator leaves the template alone as long as
 the `City` spec does not change). It puts the supervisor's lock and socket on the volume, which is what the design
 avoids. If it is the one that works, a field of the `City` is the right answer, and that is a decision for the
@@ -280,7 +280,8 @@ maintainers.
 
 ## What stage 1 asks of `gc`
 
-Read from the code of `gc` v1.5.1 and `main` (`a34ec5761`); nothing was run against either.
+Read from the code of `gc` v1.5.1 and `main` (`a34ec5761`). The run of `hack/e2e.sh` used `gc` built from
+`main` in December 2026; nothing was run against v1.5.1.
 
 | What the operator or the agent relies on | v1.5.1 | `main` |
 |---|---|---|
@@ -296,6 +297,6 @@ Read from the code of `gc` v1.5.1 and `main` (`a34ec5761`); nothing was run agai
 
 With `v1.5.1`, a city whose sessions need Secrets in their Pods has no `city.toml` way to say so; local sessions
 (`Hybrid` without `remoteMatch`) inherit the supervisor's environment and do not need it.
-Not established without a cluster: `gc init --from ... --beads-target external` on a directory that comes from
-git (the trial this was built from used `--template`), the `HOME` choice above, and whether the reference image's
-`dolt` copied from the official image runs on Ubuntu 24.04.
+Established by that run, with `gc` `main` only: `gc init --from ... --beads-target external` on a directory that
+comes from git, the `HOME` choice above, and the reference image's `dolt`, copied from the official image, on
+Ubuntu 24.04.
