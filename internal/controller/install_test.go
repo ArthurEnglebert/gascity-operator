@@ -8,19 +8,24 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	"sigs.k8s.io/yaml"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 
+	"github.com/gastownhall/gascity-operator/internal/agentstate"
 	"github.com/gastownhall/gascity-operator/internal/render"
 )
 
@@ -284,5 +289,50 @@ func TestReconcilesUnderShippedRBAC(t *testing.T) {
 	getSTS(t, ns, "example-city")
 	if err := k8s.Get(ctx, key(ns, "example-city-supervisor"), &rbacv1.RoleBinding{}); err != nil {
 		t.Fatalf("the city's RoleBinding was not created under the shipped role: %v", err)
+	}
+	// The NetworkPolicies are made by default: the shipped role allows them.
+	for _, name := range []string{"example-city-supervisor", "example-city-sessions"} {
+		if err := k8s.Get(ctx, key(ns, name), &networkingv1.NetworkPolicy{}); err != nil {
+			t.Fatalf("the NetworkPolicy %s was not created under the shipped role: %v", name, err)
+		}
+	}
+
+	// And so are the events: the recorder writes them with the operator's own
+	// identity, which must be allowed to create events.k8s.io events.
+	cs, err := kubernetes.NewForConfig(user.Config())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	b := events.NewBroadcaster(&events.EventSinkImpl{Interface: cs.EventsV1()})
+	if err := b.StartRecordingToSinkWithContext(rctx); err != nil {
+		t.Fatal(err)
+	}
+	defer b.Shutdown()
+	e.r.Recorder = b.NewRecorder(scheme, "gascity-operator")
+	e.reader.set(&agentstate.State{LastError: "seed failed: git clone exited with code 128", LastErrorSource: agentstate.ErrorSourceSeed}, nil)
+	e.reconcile(t, ns, "example-city")
+	admin, err := kubernetes.NewForConfig(restConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		list, err := admin.EventsV1().Events(ns).List(ctx, metav1.ListOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, ev := range list.Items {
+			found = found || ev.Reason == ReasonSeedFailed
+		}
+		if found {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no event was written under the shipped role (%d events): does it allow events.k8s.io?", len(list.Items))
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }
