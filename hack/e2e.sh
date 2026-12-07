@@ -4,7 +4,11 @@
 #
 # The steps were first played by hand on a real k3s cluster (the times quoted
 # below are the ones seen there); the script as a whole has never been run, and
-# neither has the optional "agent in a Pod" step. Every step says what you should
+# neither has the optional "agent in a Pod" step, nor what it now checks (the
+# city volume shared with the session Pod, the City that owns the session Pods,
+# the NetworkPolicies and the events). The last two need a gc that knows
+# GC_K8S_VOLUME_MOUNTS and GC_K8S_OWNER_REFERENCE (docs/install.md says which gc
+# does). Every step says what you should
 # see; a step that does not show it stops the script and prints what to look at.
 #
 # Usage:
@@ -37,6 +41,11 @@
 #                     sessions.remoteMatch to that name (a session goes to a Pod when
 #                     its name contains it) and adds step 5b, which starts one session
 #                     and waits for its Pod. Unset: the step is skipped.
+#   STORAGE_CLASS     optional. storageClassName of the city's volume (supervisor.storage). Unset:
+#                     the cluster's default class. The Dolt volume always uses the default class.
+#   ACCESS_MODE       optional, ReadWriteOnce (the default) or ReadWriteMany. Use ReadWriteMany with a
+#                     shared storage class (STORAGE_CLASS) to let the supervisor and the session Pods
+#                     run on different nodes; with ReadWriteOnce they all run on the volume's node.
 #   NS                namespace of the test (default: gascity-e2e).
 #   USE_GC_HOME=1     known fallback if the first run fails on HOME: remove HOME from the
 #                     city's StatefulSet and set GC_HOME=/gc/home/.gc instead. This edits
@@ -71,6 +80,12 @@ PATH_IN_REPO="${PATH_IN_REPO:-}"
 TIMEOUT="${TIMEOUT:-10m}"
 IMAGE_PULL_SECRET="${IMAGE_PULL_SECRET:-}"
 AGENT_POD="${AGENT_POD:-}"
+STORAGE_CLASS="${STORAGE_CLASS:-}"
+ACCESS_MODE="${ACCESS_MODE:-}"
+case "$ACCESS_MODE" in
+  ""|ReadWriteOnce|ReadWriteMany) ;;
+  *) echo "ACCESS_MODE must be ReadWriteOnce or ReadWriteMany, not: $ACCESS_MODE" >&2; exit 2 ;;
+esac
 CITY="example-city"
 DOLT="main"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
@@ -233,6 +248,11 @@ CITY_LINES=(
 [ -n "$PATH_IN_REPO" ] && CITY_LINES+=("      path: ${PATH_IN_REPO}")
 [ -n "${GIT_CREDENTIALS_SECRET:-}" ] && CITY_LINES+=("      credentialsSecretRef: {name: ${GIT_CREDENTIALS_SECRET}}")
 CITY_LINES+=("  supervisor:" "    image: ${CITY_IMAGE}")
+if [ -n "$STORAGE_CLASS" ] || [ -n "$ACCESS_MODE" ]; then
+  CITY_LINES+=("    storage:")
+  [ -n "$STORAGE_CLASS" ] && CITY_LINES+=("      storageClassName: ${STORAGE_CLASS}")
+  [ -n "$ACCESS_MODE" ] && CITY_LINES+=("      accessModes: [${ACCESS_MODE}]")
+fi
 [ -n "$IMAGE_PULL_SECRET" ] && CITY_LINES+=("    imagePullSecrets: [{name: ${IMAGE_PULL_SECRET}}]")
 [ -n "${MODEL_SECRET:-}" ] && CITY_LINES+=("    envFrom:" "      - secretRef: {name: ${MODEL_SECRET}}")
 # sessions.k8s.imagePullSecrets is left empty on purpose: it defaults to the supervisor's.
@@ -253,14 +273,23 @@ until_true "the Pod exists" 300 k get pod "$CITY-0"
 run kubectl -n "$NS" wait --for=condition=Ready "city/$CITY" --timeout="$TIMEOUT"
 
 # ---------------------------------------------------------------------------
-step "4. read the status" "phase Ready, conditions Ready, SupervisorRunning and StoreReachable all True, a gcVersion"
+step "4. read the status" "phase Ready, conditions Ready, SupervisorRunning and StoreReachable all True, a gcVersion; two NetworkPolicies ($CITY-supervisor and $CITY-sessions), owned by the City; the volume claim with the access mode asked for"
 run kubectl -n "$NS" get city "$CITY"
+run kubectl -n "$NS" get networkpolicy "$CITY-supervisor" "$CITY-sessions"
+run kubectl -n "$NS" get pvc "data-$CITY-0" -o 'jsonpath={.spec.accessModes}{"\n"}'
+run kubectl -n "$NS" get events --field-selector "involvedObject.kind=City,involvedObject.name=$CITY"
 runsh "kubectl -n '$NS' get city '$CITY' -o jsonpath='{range .status.conditions[*]}{.type}={.status} ({.reason}){\"\\n\"}{end}'"
 if [ "$DRY" = 0 ]; then
   [ "$(city_condition Ready)" = True ] || fail "the city is not Ready"
   [ "$(city_condition SupervisorRunning)" = True ] || fail "SupervisorRunning is not True"
   [ "$(city_condition StoreReachable)" = True ] || fail "StoreReachable is not True"
   [ -n "$(jp_city '{.status.gcVersion}')" ] || fail "gcVersion is empty: the agent has not read /health"
+  [ "$(k get networkpolicy "$CITY-supervisor" -o 'jsonpath={.metadata.ownerReferences[0].kind}')" = City ] \
+    || fail "the NetworkPolicy $CITY-supervisor is not owned by the City" "kubectl -n $NS get networkpolicy $CITY-supervisor -o yaml"
+  k get networkpolicy "$CITY-sessions" >/dev/null 2>&1 || fail "no NetworkPolicy $CITY-sessions" "kubectl -n $NS get networkpolicy"
+  want_mode="${ACCESS_MODE:-ReadWriteOnce}"
+  [ "$(k get pvc "data-$CITY-0" -o 'jsonpath={.spec.accessModes[0]}')" = "$want_mode" ] \
+    || fail "the volume claim does not have the access mode $want_mode" "kubectl -n $NS get pvc data-$CITY-0 -o yaml"
 fi
 
 # ---------------------------------------------------------------------------
@@ -296,6 +325,27 @@ if [ -n "$AGENT_POD" ]; then
       k get pods -l app=gc-agent -o 'jsonpath={.items[0].spec.imagePullSecrets[*].name}' | grep -qw "$IMAGE_PULL_SECRET" \
         || fail "the agent Pod does not list $IMAGE_PULL_SECRET" "kubectl -n $NS get pods -l app=gc-agent -o yaml"
     fi
+  fi
+
+  # The session Pod holds the city: a file it writes on /workspace is read from the supervisor's Pod, because
+  # both mount the same volume (the operator passes GC_K8S_VOLUME_MOUNTS). A gc that does not know that
+  # variable copies the city into the Pod instead, and the file stays there.
+  AGENT_POD_NAME=""
+  PROBE_FILE=".e2e-session-probe"
+  if [ "$DRY" = 0 ]; then AGENT_POD_NAME="$(k get pods -l app=gc-agent -o 'jsonpath={.items[0].metadata.name}')"; fi
+  say "+ the session Pod (label app=gc-agent) writes /workspace/$PROBE_FILE; the supervisor reads /gc/cities/$CITY/$PROBE_FILE"
+  if [ "$DRY" = 0 ]; then
+    k get pod "$AGENT_POD_NAME" -o 'jsonpath={.spec.volumes[*].persistentVolumeClaim.claimName}' | grep -qw "data-$CITY-0" \
+      || fail "the session Pod does not mount the city volume data-$CITY-0" \
+        "kubectl -n $NS get pod $AGENT_POD_NAME -o yaml" "the gc of the city image: it must know GC_K8S_VOLUME_MOUNTS (docs/install.md)"
+    SESSION_CONTAINER="$(k get pod "$AGENT_POD_NAME" -o 'jsonpath={.spec.containers[0].name}')"
+    k exec "$AGENT_POD_NAME" -c "$SESSION_CONTAINER" -- sh -c "echo from-the-session > /workspace/$PROBE_FILE" \
+      || fail "the session Pod cannot write on /workspace" \
+        "the user and group of the Pods (supervisor.podSecurityContext, GC_K8S_RUN_AS_USER, GC_K8S_FS_GROUP): kubectl -n $NS get pod $AGENT_POD_NAME -o yaml"
+    [ "$(k exec "$CITY-0" -c gc -- cat "/gc/cities/$CITY/$PROBE_FILE" 2>/dev/null)" = from-the-session ] \
+      || fail "a file written by the session on /workspace is not read from the supervisor" \
+        "kubectl -n $NS get pod $AGENT_POD_NAME -o yaml (volumes, volumeMounts)" "the gc of the city image: it must know GC_K8S_VOLUME_MOUNTS"
+    k exec "$CITY-0" -c gc -- rm -f "/gc/cities/$CITY/$PROBE_FILE"
   fi
 else
   say ""
@@ -378,8 +428,24 @@ if [ "$KEEP" = 1 ]; then
   say "Remove it by hand: kubectl delete namespace $NS; kubectl delete -f dist/install.yaml (with the image sed of step 1)"
   exit 0
 fi
-step "10. remove everything" "no City, no DoltCluster, no volume, no namespace, no installation left"
-run kubectl -n "$NS" delete city "$CITY" --wait=true
+if [ -n "$AGENT_POD" ]; then
+  step "10. delete the City" "the session Pods (label app=gc-agent) go with it, within 3 minutes: the City owns them (the operator passes GC_K8S_OWNER_REFERENCE) and Kubernetes' garbage collector removes what an owner leaves"
+  if [ "$DRY" = 0 ]; then
+    [ "$(k get pods -l app=gc-agent -o 'jsonpath={.items[0].metadata.ownerReferences[0].kind}')" = City ] \
+      || fail "the session Pod is not owned by the City" \
+        "kubectl -n $NS get pods -l app=gc-agent -o yaml (ownerReferences)" "the gc of the city image: it must know GC_K8S_OWNER_REFERENCE (docs/install.md)"
+    [ "$(k get pods -l app=gc-agent -o 'jsonpath={.items[0].metadata.ownerReferences[0].uid}')" = "$(jp_city '{.metadata.uid}')" ] \
+      || fail "the session Pod's owner is not this City (the uid differs)" "kubectl -n $NS get pods -l app=gc-agent -o yaml"
+  fi
+  run kubectl -n "$NS" delete city "$CITY" --wait=true
+  no_session_pods() { [ -z "$(k get pods -l app=gc-agent -o name)" ]; }
+  until_true "no session Pod is left" 180 no_session_pods
+else
+  say ""
+  say "== 10. delete the City: its session Pods are checked only with AGENT_POD (see 5b)"
+fi
+step "11. remove everything" "no City, no DoltCluster, no volume, no namespace, no installation left"
+run kubectl -n "$NS" delete city "$CITY" --wait=true --ignore-not-found
 run kubectl -n "$NS" delete doltcluster "$DOLT" --wait=true
 # Deleting a StatefulSet keeps its volumes: remove them by name.
 run kubectl -n "$NS" delete pvc "data-$CITY-0" "dolt-data-$DOLT-dolt-0" --ignore-not-found
