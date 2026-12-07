@@ -141,7 +141,8 @@ func sessionEnv(c *gascityv1alpha1.City) []corev1.EnvVar {
 	if s.K8s.PriorityClassName != "" {
 		env = append(env, corev1.EnvVar{Name: "GC_K8S_PRIORITY_CLASS_NAME", Value: s.K8s.PriorityClassName})
 	}
-	return env
+	// What Kubernetes does for the Pods: their volume, their user, their owner.
+	return append(env, sessionPodsEnv(c)...)
 }
 
 // sessionPullSecrets are the image pull secrets wanted on the ServiceAccount
@@ -292,10 +293,35 @@ func CityStatefulSet(c *gascityv1alpha1.City, dolt DoltTarget, agentImage string
 	env = append(env, sessionEnv(c)...)
 	env = append(env, sup.Env...)
 
+	accessModes := sup.Storage.AccessModes
+	if len(accessModes) == 0 {
+		accessModes = []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce}
+	}
+
 	mounts := []corev1.VolumeMount{
 		{Name: "data", MountPath: VolumeMountPath},
 		{Name: "run", MountPath: RuntimeDir},
 		{Name: "agent", MountPath: AgentDir},
+	}
+	install := corev1.Container{
+		Name:    "install",
+		Image:   agentImage,
+		Command: []string{"/city-agent", "install", AgentBinary},
+		SecurityContext: &corev1.SecurityContext{
+			AllowPrivilegeEscalation: ptr.To(false),
+			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			ReadOnlyRootFilesystem:   ptr.To(true),
+		},
+		VolumeMounts: []corev1.VolumeMount{{Name: "agent", MountPath: AgentDir}},
+	}
+	if p := sup.CityMountPath; p != "" {
+		// The city directory, a second time, where the sessions' Pods see it.
+		// The kubelet makes a missing sub-directory as root, which the agent
+		// could not write the seed into: the init container makes it first,
+		// as the user the Pod runs as.
+		mounts = append(mounts, corev1.VolumeMount{Name: "data", MountPath: p, SubPath: CityDirInVolume(c)})
+		install.Command = []string{"/city-agent", "install", "--mkdir=" + VolumeMountPath + "/" + CityDirInVolume(c), AgentBinary}
+		install.VolumeMounts = append(install.VolumeMounts, corev1.VolumeMount{Name: "data", MountPath: VolumeMountPath})
 	}
 	volumes := []corev1.Volume{
 		{Name: "run", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
@@ -318,17 +344,7 @@ func CityStatefulSet(c *gascityv1alpha1.City, dolt DoltTarget, agentImage string
 			Tolerations:                   sup.Tolerations,
 			TerminationGracePeriodSeconds: ptr.To(grace),
 			SecurityContext:               supervisorPodSecurity(c),
-			InitContainers: []corev1.Container{{
-				Name:    "install",
-				Image:   agentImage,
-				Command: []string{"/city-agent", "install", AgentBinary},
-				SecurityContext: &corev1.SecurityContext{
-					AllowPrivilegeEscalation: ptr.To(false),
-					Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
-					ReadOnlyRootFilesystem:   ptr.To(true),
-				},
-				VolumeMounts: []corev1.VolumeMount{{Name: "agent", MountPath: AgentDir}},
-			}},
+			InitContainers:                []corev1.Container{install},
 			Containers: []corev1.Container{{
 				Name:            "gc",
 				Image:           sup.Image,
@@ -375,7 +391,7 @@ func CityStatefulSet(c *gascityv1alpha1.City, dolt DoltTarget, agentImage string
 			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
 				ObjectMeta: metav1.ObjectMeta{Name: "data"},
 				Spec: corev1.PersistentVolumeClaimSpec{
-					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					AccessModes:      accessModes,
 					StorageClassName: sup.Storage.StorageClassName,
 					Resources:        corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: size}},
 				},

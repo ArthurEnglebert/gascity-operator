@@ -79,6 +79,11 @@ func main() {
 	if err := (&controller.CityReconciler{
 		Client: mgr.GetClient(), Scheme: scheme, AgentImage: agentImage,
 		Prober: controller.TCPProber{}, Reader: controller.HTTPAgentReader{},
+		OperatorNamespace: operatorNS,
+		// The address of the cluster's API Service, which a city that limits
+		// its egress is allowed to reach (empty outside a cluster).
+		APIServerHost: os.Getenv("KUBERNETES_SERVICE_HOST"),
+		Recorder:      mgr.GetEventRecorder("gascity-operator"),
 	}).SetupWithManager(mgr); err != nil {
 		fail("City controller: " + err.Error())
 	}

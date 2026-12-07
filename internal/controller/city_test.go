@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 
@@ -61,16 +62,18 @@ func (f *fakeReader) set(s *agentstate.State, err error) {
 }
 
 type cityEnv struct {
-	r      *CityReconciler
-	prober *fakeProber
-	reader *fakeReader
+	r        *CityReconciler
+	prober   *fakeProber
+	reader   *fakeReader
+	recorder *events.FakeRecorder
 }
 
 func newCityEnv() *cityEnv {
-	e := &cityEnv{prober: &fakeProber{}, reader: &fakeReader{err: context.DeadlineExceeded}}
+	e := &cityEnv{prober: &fakeProber{}, reader: &fakeReader{err: context.DeadlineExceeded}, recorder: events.NewFakeRecorder(100)}
 	e.r = &CityReconciler{
 		Client: k8s, Scheme: scheme, AgentImage: "registry.example.com/gascity-operator:test",
 		Prober: e.prober, Reader: e.reader,
+		OperatorNamespace: "gascity-system", APIServerHost: "10.43.0.1", Recorder: e.recorder,
 		Now: func() time.Time { return time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC) },
 	}
 	return e

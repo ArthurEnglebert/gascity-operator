@@ -22,6 +22,7 @@ const (
 	ReasonNoDoltCluster    = "NoDoltCluster"
 	ReasonDoltNotFound     = "DoltClusterNotFound"
 	ReasonReservedEnv      = "ReservedEnv"
+	ReasonInvalidSpec      = "InvalidSpec"
 	ReasonWaitingForPod    = "WaitingForPod"
 	ReasonAgentUnreachable = "AgentUnreachable"
 	ReasonCityOpen         = "CityOpen"
