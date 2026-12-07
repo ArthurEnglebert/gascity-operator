@@ -10,7 +10,8 @@ author. [`hack/e2e.sh`](../hack/e2e.sh) is the scenario that replays it; run it 
 
 - A Kubernetes cluster, 1.29 or newer (the CRDs use CEL validation rules). The tests ran against 1.35.
 - `kubectl`, and the right to install CRDs and a ClusterRole.
-- A storage class that gives ReadWriteOnce volumes (two: one for Dolt, one for the city).
+- A storage class that gives ReadWriteOnce volumes (two: one for Dolt, one for the city). Sessions on several
+  nodes need a ReadWriteMany class for the city volume: see "The city volume: access mode" in section 4.
 - A **city image**: any image that holds `gc`, `bd`, `dolt` (2.6.0 or newer for `gc` `main`), `git` (2.31 or
   newer if you pass the forge credentials by variables), `tmux`, and the small tools `gc` refuses to start
   without (`jq`, `lsof`, `pgrep`, `flock`: a city whose image misses one stays in `Seeding`, and the Pod's log
@@ -29,7 +30,7 @@ author. [`hack/e2e.sh`](../hack/e2e.sh) is the scenario that replays it; run it 
 # copies into every city Pod.
 docker build -t registry.example.com/gascity-operator:0.1.0 .
 
-# The reference city image. GC_REF is a tag or a branch of gc: see "What stage 1 asks of gc" for what each can do.
+# The reference city image. GC_REF is a tag or a branch of gc: see "What the operator asks of gc" for what each can do.
 docker build -f images/city/Dockerfile --build-arg GC_REF=main -t registry.example.com/gascity-city:main .
 
 # gc with the fixes this operator was tried with, until they are upstream: a Dolt account that is not root,
@@ -133,13 +134,106 @@ spec:
 | `supervisor.image` | required |
 | `supervisor.env`, `envFrom` | copied as they are |
 | `supervisor.resources`, `nodeSelector`, `tolerations`, `imagePullSecrets`, `imagePullPolicy` | for the Pod |
-| `supervisor.storage` | `size` (default `20Gi`), `storageClassName`; immutable |
+| `supervisor.storage` | `size` (default `20Gi`), `storageClassName`, `accessModes` (default `[ReadWriteOnce]`; `ReadWriteMany` allowed); immutable |
+| `supervisor.cityMountPath` | a second path, in the supervisor's container, where the city directory is mounted as well (see "The city directory at the sessions' path"); empty means none |
 | `supervisor.podSecurityContext` | replaces the default (user and group 10001, fsGroup 10001, RuntimeDefault seccomp) |
 | `supervisor.terminationGracePeriodSeconds` | default 60; the agent gives `gc` 10 s less to stop before it kills it |
 | `supervisor.identity` | `name` and `email` for git and Dolt commits (default `Gas City`, `gascity@localhost`) |
 | `sessions.provider` | `Hybrid` (default) or `K8s`; `remoteMatch`; `k8s.image`, `resources`, `prebaked`, `priorityClassName`, `imagePullSecrets` (see section 3; default the supervisor's) |
+| `sessions.k8s.mountCityVolume` | default `true`: the sessions' Pods mount the city's volume on `/workspace` (see "The sessions' Pods") |
+| `sessions.k8s.volumeMounts` | more claims for the sessions' Pods: `claimName`, `mountPath`, `subPath`, `readOnly` |
+| `network.networkPolicy` | default `true`: the operator makes the city's NetworkPolicies (see "NetworkPolicies") |
+| `network.egressAllowedCIDRs` | when set, limits what the city's Pods may connect to |
 
-`source` and `cityName` cannot change after creation: the directory is seeded once.
+`source` and `cityName` cannot change after creation: the directory is seeded once. A spec that the schema cannot
+refuse but the operator will not apply (a `cityMountPath` that covers a path of the operator, two session mounts on
+one path, a range that is not a CIDR) leaves the `City` `Failed`, with reason `InvalidSpec` and the cause in the
+message of `Ready`; nothing is created or changed.
+
+The operator describes; Kubernetes does. The operator starts the supervisor and nothing else: it never creates or
+stops the sessions' Pods, reads no Secret, writes in the city directory only to seed it, and adds no container to
+the supervisor's Pod. What the sessions' Pods need to know goes to `gc` by environment variables (all of them
+`GC_K8S_*`, which `supervisor.env` may not set), and what Kubernetes can do by itself is left to it.
+
+### The sessions' Pods: volume, user, owner
+
+This applies when sessions run as Pods (`sessions.provider: K8s`, or `Hybrid` with a `remoteMatch`). With `Hybrid`
+and no `remoteMatch`, `gc` creates no Pod and the operator passes nothing of what follows.
+
+- **The city's volume** (`GC_K8S_VOLUME_MOUNTS`). With `sessions.k8s.mountCityVolume: true` (the default) the
+  operator tells `gc` to mount the city's own claim (`data-<city>-0`) in every session Pod, on `/workspace`, at the
+  sub-directory of the city (`cities/<cityName>`). A volume mounted exactly on `/workspace` *holds the city* for
+  `gc`: it copies nothing into the Pod, and what a session writes under `/workspace` is what the supervisor reads
+  at `/gc/cities/<cityName>`. That is why it is the default: a session sees the city that the supervisor runs, and
+  not a copy that drifts. `false` keeps the copy that `gc` makes into an `emptyDir` of each Pod. Further claims
+  of your own go in `sessions.k8s.volumeMounts` (`claimName` of a claim that exists in the namespace, `mountPath`,
+  `subPath`, `readOnly`: the names of a Kubernetes volume mount); `gc` refuses a read-only volume on `/workspace`,
+  and so does the operator.
+- **The user** (`GC_K8S_RUN_AS_USER`, `GC_K8S_RUN_AS_GROUP`, `GC_K8S_FS_GROUP`). When the operator mounts a volume
+  in the sessions' Pods, they run as the user, group and `fsGroup` of the supervisor's Pod (from
+  `supervisor.podSecurityContext`, or the default 10001, of which the fields that are set are passed). Without
+  that, a volume that the two Pods share would not be writable on both sides. Do not set `LINUX_USERNAME` in
+  `supervisor.env` with it: `gc` refuses it next to an explicit user.
+- **The owner** (`GC_K8S_OWNER_REFERENCE`). The operator passes the `City` as the owner of every session Pod (its
+  `apiVersion`, `kind`, `name` and `uid`; the reference is not a controller and does not block deletion). The owner
+  is the `City` and not the supervisor's Pod, which is replaced at every restart and whose sessions must outlive it.
+  Consequence: **deleting the `City` removes its sessions' Pods**, by Kubernetes' garbage collector, which the
+  operator does not help. A Pod that finishes (`Succeeded`, `Failed`) is not collected by this: its owner is alive,
+  and clearing finished Pods is `gc`'s own cleanup. A session Pod made before the owner was passed keeps none.
+
+### The city directory at the sessions' path
+
+A city's configuration may hold absolute paths (`/workspace/rigs/...`), and the sessions' Pods see the city under
+`/workspace`. `supervisor.cityMountPath: /workspace` mounts the same volume at the same sub-directory **also** at
+that path in the supervisor's container, so that the paths mean the same thing in both. It must be absolute and
+clean, and may not be, hold or lie inside `/`, `/gc`, `/run/gc`, `/opt/gascity` or `/secrets/git`. The city agent
+does not need to know: it keeps working on `/gc/cities/<cityName>`, which is the same directory. A city whose
+configuration has no such path needs nothing. Two things to know. The first start makes the sub-directory in
+the init container, as the Pod's user, because the kubelet would make a missing one as root and the seed could not
+write in it. And the directory is a mount point in the supervisor's container: the agent only empties it (never
+removes it), but a `gc init` that replaced the directory itself instead of filling it would fail on it. The mount
+has not been tried on a cluster.
+
+### The city volume: access mode
+
+`supervisor.storage.accessModes` is the access mode of the city's claim: `ReadWriteOnce` (the default) or
+`ReadWriteMany`. It is immutable, like the rest of the storage: changing it means a new `City` (and a new claim).
+
+- **`ReadWriteOnce`**: the volume is attached to one node. The supervisor's Pod and every session Pod that mounts
+  the city volume must run **on that node**; a session Pod that the scheduler places elsewhere stays `Pending`
+  (`Multi-Attach error` in its events). Fine for a single-node cluster (k3s on one machine) or when you pin the
+  sessions to the supervisor's node with a `nodeSelector`; the operator has no field for the sessions' placement
+  (the `city.toml` has `[session.k8s]` for that).
+- **`ReadWriteMany`**: Pods on any node may mount it. You need it as soon as sessions run on other nodes than the
+  supervisor, and a `storageClassName` that provides it (NFS, CephFS and the like).
+
+`mountCityVolume: false` removes the constraint, at the price of the copy.
+
+### NetworkPolicies
+
+By default the operator makes two NetworkPolicies for the city, owned by the `City` (`network.networkPolicy:
+false` removes them, and only them): `<city>-supervisor` for the supervisor's Pod and `<city>-sessions` for the
+sessions' Pods (the label `app=gc-agent`, which `gc` puts on them). They accept connections from the Pods of the
+city's namespace and, for the supervisor, from the operator's namespace on the agent's port (how it reads
+`/state`). The kubelet's probes come from the node, which a NetworkPolicy does not stop on the CNIs that enforce
+them. There are two, not one, because one policy has one selector and the two kinds of Pod share no label; neither
+touches the other Pods of the namespace, nor the `DoltCluster`, which has its own. **They have no effect if your
+cluster does not enforce NetworkPolicies** (k3s does, through its embedded controller, unless it was started
+without it).
+
+The egress is left free. `network.egressAllowedCIDRs` limits it: the Pods may then connect to those ranges, to DNS
+(port 53, any address: the resolver's address is not one the operator knows), to the Pods of the namespace (so to
+Dolt), and to the address of the cluster's API Service as the operator sees it. List what is outside the cluster:
+the git host, the model provider's API, the registry if the Pods pull at start. Two things to know:
+
+- A CNI that applies the policy **after** it has translated the API Service to its real address (most do) wants
+  that address too: add the control plane's, which `kubectl get endpoints kubernetes` prints (as `/32`), to the list.
+  The Service address that the operator adds is then useless but harmless.
+- A provider whose addresses change (a CDN) cannot be listed as ranges. If you need more than ranges (a name, a port
+  per range), do not set the field: add a policy of your own next to these, since policies add up.
+
+An existing `City` gets the policies when the operator is upgraded, since `networkPolicy` defaults to `true`;
+so does its Pod, which is replaced because the variables above are new in its template.
 
 **Names.** Everything the operator creates is named after the object (`<city>`, `<city>-0`, `<dolt>-dolt`), so
 the API refuses a `City` whose name is not a DNS label starting with a letter (no dot, no capital, no leading digit)
@@ -208,11 +302,19 @@ kubectl -n example logs example-city-0 -c gc
   restarted because of it**.
 - **`status.lastError`**: a sentence the agent composed ("seed failed: git clone exited with code 128"). The
   command's own output, which may quote a URL, is in the container's log, with the user and password of URLs
-  removed. There is one exception: when `gc` lists the city but cannot open it (a configuration it refuses, a
-  provider that the `city.toml` does not declare), the agent publishes the reason `gc` gives, as one line of at
-  most 400 characters, without the credentials of URLs, after `the city does not open:`. The same text ends the
-  message of the `Ready` condition (reason `CityNotOpen`), which `kubectl describe city` shows, and it goes as
-  soon as the city opens. The full text is in the container's log.
+  removed. There are two exceptions, each one line of at most 400 characters, without the credentials of URLs:
+  when `gc` lists the city but cannot open it (a configuration it refuses, a provider that the `city.toml` does not
+  declare), the reason `gc` gives, after `the city does not open:`; and when `gc register` fails, the last useful
+  line of its output, after the exit code (`register failed: gc register exited with code 1: loading city.toml:
+  parsing config: toml: line 334 ...`). The first text also ends the message of the `Ready` condition (reason
+  `CityNotOpen`), which `kubectl describe city` shows, and goes as soon as the city opens. The full text is in the
+  container's log.
+- **Events** on the `City` (`kubectl describe city`, `kubectl get events`), for what the Pod's log alone used to
+  say, each written when it changes and not at every pass: `SeedFailed` (the identities or the seed fail),
+  `RegisterFailed` (`gc register` fails, with the cause above), `CityNotOpen` (`gc` lists the city and cannot open
+  it) and `SupervisorRestarted` (the agent started `gc` again; the count is `status.supervisorRestarts`). All are
+  `Warning`s. Waiting for Dolt and a foreign supervisor are not events: they go by themselves. Events are kept by
+  the cluster for about an hour.
 - The Pod has three routes on port 8080: `/healthz` (liveness: 200 unless a live `gc` has not answered `/health`
   for 60 s; **it never looks at the database and stays 200 during the seed**; the kubelet restarts the container
   after 3 minutes of failure), `/readyz` (readiness) and `/state` (what the operator reads).
@@ -229,8 +331,9 @@ kubectl -n example logs example-city-0 -c gc
 - **Rotate a Secret**: change it, then delete the Pod (section 5).
 - **A city that never opens blocks the rollout** to a fixed image (a StatefulSet waits for the previous Pod to be
   ready): fix the cause, then `kubectl delete pod example-city-0`.
-- **Delete a `City`**: the StatefulSet and its Pod go; **the volume stays** (`data-example-city-0`; the Dolt's is
-  `dolt-data-main-dolt-0`). To start a city from scratch, delete the claim too. Whatever is in the Dolt database
+- **Delete a `City`**: the StatefulSet, its Pod, the NetworkPolicies **and the sessions' Pods** go (with a `gc`
+  that knows `GC_K8S_OWNER_REFERENCE`: see "What the operator asks of `gc`"); **the volume stays**
+  (`data-example-city-0`; the Dolt's is `dolt-data-main-dolt-0`). To start a city from scratch, delete the claim too. Whatever is in the Dolt database
   stays too: the next seed of a city of the same name meets a database that exists.
 - **Layout of the volume**, which stage 2 must keep or migrate: `/gc/home` (`HOME`), `/gc/cities/<cityName>`
   (the city directory), `/gc/state/city-agent/seeded` (the marker), `/gc/seed-tmp` (scratch).
@@ -241,6 +344,11 @@ kubectl -n example logs example-city-0 -c gc
 |---|---|
 | `Pending`, reason `NoDoltCluster` | there is no `DoltCluster` in the namespace: the operator never creates one |
 | `Pending`, reason `OnlyOneCityPerNamespace` | another `City` of the namespace holds the place; the oldest running one keeps it |
+| `Failed`, reason `InvalidSpec` | the message says which field: `cityMountPath` on a path of the operator, two `sessions.k8s.volumeMounts` on one path, `egressAllowedCIDRs` that is not a CIDR |
+| a session Pod stays `Pending`, `Multi-Attach error` in its events | the city volume is `ReadWriteOnce` and the Pod was placed on another node than the supervisor's: use `ReadWriteMany`, or keep the Pods on one node (section 4) |
+| a session cannot write on `/workspace` | the Pod's user and `fsGroup` differ from the volume's: they follow `supervisor.podSecurityContext` (section 4), with a `gc` that knows `GC_K8S_RUN_AS_USER`, `GC_K8S_RUN_AS_GROUP` and `GC_K8S_FS_GROUP` |
+| what a session writes on `/workspace` is not in the supervisor's city | the session Pod copied the city instead of mounting it: the `gc` of the image does not know `GC_K8S_VOLUME_MOUNTS`, or `mountCityVolume` is `false` (`kubectl get pod <pod> -o yaml`, volumes) |
+| deleting the `City` leaves session Pods | the `gc` of the image does not know `GC_K8S_OWNER_REFERENCE` (a Pod made by an older `gc` has no owner): delete them by label, `kubectl delete pods -l app=gc-agent` |
 | `Failed`, reason `ReservedEnv` | `supervisor.env` sets a name the operator owns (the message lists them, never their values) |
 | `Seeding` for a long time, `lastError` set | `kubectl logs example-city-0 -c gc`: the clone or `gc init` output is there. Private repository: `credentialsSecretRef`. `gc init --from` refuses some sources (a `city.toml` that reserves a bead prefix, for instance) |
 | `Degraded`, `lastError` "register failed" | `gc register` did not succeed and the supervisor does not list the city. The agent tries again every minute. Look at the log |
@@ -249,7 +357,7 @@ kubectl -n example logs example-city-0 -c gc
 | `Starting`, the Pod is not ready, `lastError` "waiting for the Dolt server" | the Dolt Service does not answer from the city Pod: a NetworkPolicy, or Dolt is down |
 | `Degraded`, `Ready=False`, `lastError` "the city does not open: provider catalog is missing referenced providers…" | the `city.toml` uses a provider it does not declare: add it (section 8, "Declare the provider") |
 | the container is refused with `runAsNonRoot and image has non-numeric user` | the image's `USER` is a name: make it a number (section 2) |
-| `SupervisorRunning` stays `Unknown` | the operator cannot read the agent: outside the cluster, or a NetworkPolicy between namespaces |
+| `SupervisorRunning` stays `Unknown` | the operator cannot read the agent: outside the cluster, or a NetworkPolicy between namespaces (the city's own lets the operator's namespace reach the agent's port; another policy of yours may not) |
 
 **Declare the provider.** An agent that uses a provider the `city.toml` does not declare stops the whole city from
 launching sessions, not only that agent: `gc` refuses the configuration (`gc-fatal: provider catalog is missing
@@ -284,7 +392,7 @@ the `City` spec does not change). It puts the supervisor's lock and socket on th
 avoids. If it is the one that works, a field of the `City` is the right answer, and that is a decision for the
 maintainers.
 
-## What stage 1 asks of `gc`
+## What the operator asks of `gc`
 
 Read from the code of `gc` v1.5.1 and `main` (`a34ec5761`). The run of `hack/e2e.sh` used `gc` built from
 `main` in December 2026; nothing was run against v1.5.1.
@@ -300,6 +408,16 @@ Read from the code of `gc` v1.5.1 and `main` (`a34ec5761`). The run of `hack/e2e
 | Dolt on the `PATH` of the city image | 2.1.0 or newer | **2.6.0 or newer** |
 | Dolt account other than `root` | not needed in stage 1 | not needed in stage 1 |
 | `[daemon] session_reconciler = "v2"` | n/a | refuses `k8s` and `hybrid`: leave it unset |
+| `GC_K8S_RUN_AS_USER`, `GC_K8S_RUN_AS_GROUP`, `GC_K8S_FS_GROUP`: the user of the sessions' Pods (passed with the city volume) | **absent** | present |
+| `GC_K8S_VOLUME_MOUNTS`: JSON `[{"claim", "mount_path", "sub_path", "read_only"}]`; a volume on exactly `/workspace` holds the city | **absent** | **absent** (not upstream yet) |
+| `GC_K8S_OWNER_REFERENCE`: JSON `{"apiVersion", "kind", "name", "uid"}`, put in `metadata.ownerReferences` of each session Pod | **absent** | **absent** (not upstream yet) |
+
+**The last two variables are not in any `gc` yet**, nor in the branch of the fork named in section 2 (they exist
+only in changes that are not merged): a `gc` that does not know a variable ignores it, so with the `gc` of this
+guide the sessions' Pods are made as before (a copy of the city in an `emptyDir`, no owner, the user of the image).
+The operator, the NetworkPolicies, the access mode and `cityMountPath` work all the same; what needs the variables
+is the shared city volume (`mountCityVolume`, `volumeMounts`) and the removal of the sessions' Pods with the `City`.
+`hack/e2e.sh` with `AGENT_POD` checks both and fails, naming the variable, on a `gc` that lacks one.
 
 With `v1.5.1`, a city whose sessions need Secrets in their Pods has no `city.toml` way to say so; local sessions
 (`Hybrid` without `remoteMatch`) inherit the supervisor's environment and do not need it.
