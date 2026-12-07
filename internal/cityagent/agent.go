@@ -24,7 +24,8 @@ type Steps interface {
 	// directory has already been seeded.
 	//
 	// The errors of every step are composed by the step in its own words and
-	// end up in /state: they never contain the output of a command.
+	// end up in /state: they never contain the output of a command, with the
+	// one exception of Register (one bounded line of gc's, see there).
 	Seed(ctx context.Context) error
 	// Register asks gc to register the city. A failed call is not a failed
 	// registration: the agent decides by what /v0/cities lists.
@@ -41,13 +42,13 @@ func (NopSteps) Register(context.Context) error   { return nil }
 // Sources of a message in LastError. A message is cleared by the step that
 // set it, never by another.
 const (
-	errStore    = "store"
-	errIdentity = "identity"
-	errSeed     = "seed"
-	errRegister = "register"
-	errGC       = "gc"
-	errCity     = "city"    // gc lists the city but cannot open it
-	errForeign  = "foreign" // a gc supervisor run that is not the agent's holds the place
+	errStore    = agentstate.ErrorSourceStore
+	errIdentity = agentstate.ErrorSourceIdentity
+	errSeed     = agentstate.ErrorSourceSeed
+	errRegister = agentstate.ErrorSourceRegister
+	errGC       = agentstate.ErrorSourceGC
+	errCity     = agentstate.ErrorSourceCity    // gc lists the city but cannot open it
+	errForeign  = agentstate.ErrorSourceForeign // a gc supervisor run that is not the agent's holds the place
 )
 
 // registrationDropPolls is how many consecutive polls may miss the city on
@@ -131,6 +132,7 @@ func (a *Agent) setErr(src, msg string) {
 	a.mu.Lock()
 	a.errSrc = src
 	a.state.LastError = msg
+	a.state.LastErrorSource = src
 	a.mu.Unlock()
 	a.logf("%s", msg)
 }
@@ -140,6 +142,7 @@ func (a *Agent) clearErr(src string) {
 	if a.errSrc == src {
 		a.errSrc = ""
 		a.state.LastError = ""
+		a.state.LastErrorSource = ""
 	}
 	a.mu.Unlock()
 }

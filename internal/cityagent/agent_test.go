@@ -554,3 +554,45 @@ func TestCityLoadErrorSurvivesOtherSteps(t *testing.T) {
 		return strings.Contains(h.state().LastError, `provider "p" is missing`)
 	})
 }
+
+// The state says which step an error comes from, and only that step takes it
+// away: the operator reads the source to decide which event to write.
+func TestErrorSourceTravelsWithTheError(t *testing.T) {
+	a := New(baseConfig(t, 1), NopSteps{})
+	a.logf = t.Logf
+	a.setErr(errRegister, "register failed: gc register exited with code 1: loading city.toml: x")
+	if s := a.State(); s.LastErrorSource != agentstate.ErrorSourceRegister || s.LastError == "" {
+		t.Fatalf("state = %+v", s)
+	}
+	a.clearErr(errSeed) // another step: nothing changes
+	if s := a.State(); s.LastErrorSource != agentstate.ErrorSourceRegister || s.LastError == "" {
+		t.Fatalf("a step took away another's error: %+v", s)
+	}
+	a.clearErr(errRegister)
+	if s := a.State(); s.LastErrorSource != "" || s.LastError != "" {
+		t.Fatalf("the error was not cleared: %+v", s)
+	}
+	// Every source the agent uses is one the operator knows.
+	for _, src := range []string{errStore, errIdentity, errSeed, errRegister, errGC, errCity, errForeign} {
+		if src == "" {
+			t.Fatal("an error source is empty")
+		}
+	}
+}
+
+// A gc register that fails, and a city that never shows up on the supervisor's
+// list: the cause of the failure is what the agent publishes.
+func TestFailedRegisterPublishesItsCause(t *testing.T) {
+	cause := "gc register exited with code 1: loading city.toml: parsing config: toml: line 334: expected value"
+	h := newHarness(t, nil, func(_ *Config, s *fakeSteps) {
+		s.registerCreates = false
+		s.registerErr = errors.New(cause)
+	})
+	h.start()
+	eventually(t, "the register error to be published", 10*time.Second, func() bool {
+		return h.state().LastError == "register failed: "+cause
+	})
+	if got := h.state().LastErrorSource; got != agentstate.ErrorSourceRegister {
+		t.Fatalf("source = %q", got)
+	}
+}
