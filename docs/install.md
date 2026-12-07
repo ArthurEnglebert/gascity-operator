@@ -30,7 +30,12 @@ author. [`hack/e2e.sh`](../hack/e2e.sh) is the scenario that replays it; run it 
 docker build -t registry.example.com/gascity-operator:0.1.0 .
 
 # The reference city image. GC_REF is a tag or a branch of gc: see "What stage 1 asks of gc" for what each can do.
-docker build -f images/city/Dockerfile --build-arg GC_REF=v1.5.1 -t registry.example.com/gascity-city:1.5.1 .
+docker build -f images/city/Dockerfile --build-arg GC_REF=main -t registry.example.com/gascity-city:main .
+
+# gc with the fixes this operator was tried with, until they are upstream: a Dolt account that is not root,
+# session Pods for harnesses whose default transport is ACP, a store-health route, and one day of
+# order-tracking history instead of seven. The branch follows upstream main.
+#   --build-arg GC_REPO=https://github.com/kkuette/gascity.git --build-arg GC_REF=ville/main
 
 # The same, with the command line of a coding agent installed by npm. The package and its version are yours:
 #   --build-arg HARNESS_NPM_PACKAGE=@github/copilot@<version>
@@ -39,7 +44,8 @@ docker build -f images/city/Dockerfile --build-arg GC_REF=v1.5.1 -t registry.exa
 # installed for it; a program that needs a newer node needs an image of your own.
 ```
 
-Neither form has been built by its author.
+Both images were built once with kaniko (amd64): the operator, and the city image with `GC_REF=main` and the
+Copilot CLI. The city image has not been built from the `ville/main` branch yet; `gc` itself was, and ran.
 
 The static binaries (`CGO_ENABLED=0`) run on the operator's distroless image and in any city image, whatever its
 libc. The base images are pinned by tag: pin them by digest for a release.
@@ -266,7 +272,7 @@ name starts at once, which is the quick way to tell a hold from a fault.
 `sessions.provider` and `remoteMatch` send it there (seen: running 33 seconds after the request). With `opencode`,
 the agents start under ACP, as local processes of the supervisor's Pod; to have them in Pods they need
 `session = "tmux"` **and** a `gc` that carries the fix "pod-bound tmux-transport sessions get the
-store identity", which is **not upstream yet**. Without that fix `gc` refuses with `no resolved store root`; with
+store identity", which is **not upstream yet** (it is on the `ville/main` branch above). Without that fix `gc` refuses with `no resolved store root`; with
 it, the Pod was active in 31 seconds. `copilot` is not concerned.
 
 **`USE_GC_HOME`.** Stage 1 puts `HOME` on the volume and leaves `GC_HOME` unset (it defaults to `$HOME/.gc`, so
