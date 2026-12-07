@@ -168,7 +168,11 @@ and no `remoteMatch`, `gc` creates no Pod and the operator passes nothing of wha
   not a copy that drifts. `false` keeps the copy that `gc` makes into an `emptyDir` of each Pod. Further claims
   of your own go in `sessions.k8s.volumeMounts` (`claimName` of a claim that exists in the namespace, `mountPath`,
   `subPath`, `readOnly`: the names of a Kubernetes volume mount); `gc` refuses a read-only volume on `/workspace`,
-  and so does the operator.
+  and so does the operator. `gc` also refuses a mount **below** `/workspace` when no volume holds the city there
+  (`mountCityVolume: false`) and the image is not `prebaked`: it would copy the city over the mount. The operator
+  refuses that too (`InvalidSpec`): mount the city volume, or set `sessions.k8s.prebaked`. `gc` checks the list again
+  when its provider starts, and refuses what the operator did not see (a mount on `/city-stage`, or on the default
+  Secret path `/tmp/claude-secret`): the cause is then in the supervisor's log, not in the status.
 - **The user** (`GC_K8S_RUN_AS_USER`, `GC_K8S_RUN_AS_GROUP`, `GC_K8S_FS_GROUP`). When the operator mounts a volume
   in the sessions' Pods, they run as the user, group and `fsGroup` of the supervisor's Pod (from
   `supervisor.podSecurityContext`, or the default 10001, of which the fields that are set are passed). Without
@@ -200,8 +204,9 @@ has not been tried on a cluster.
 `ReadWriteMany`. It is immutable, like the rest of the storage: changing it means a new `City` (and a new claim).
 
 - **`ReadWriteOnce`**: the volume is attached to one node. The supervisor's Pod and every session Pod that mounts
-  the city volume must run **on that node**; a session Pod that the scheduler places elsewhere stays `Pending`
-  (`Multi-Attach error` in its events). Fine for a single-node cluster (k3s on one machine) or when you pin the
+  the city volume must run **on that node**; a session Pod that the scheduler places elsewhere stays in `ContainerCreating`
+  (`Multi-Attach error` or `FailedAttachVolume` in its events; with a volume that is bound to a node, such as a
+  local-path one, the Pod follows the volume instead). Fine for a single-node cluster (k3s on one machine) or when you pin the
   sessions to the supervisor's node with a `nodeSelector`; the operator has no field for the sessions' placement
   (the `city.toml` has `[session.k8s]` for that).
 - **`ReadWriteMany`**: Pods on any node may mount it. You need it as soon as sessions run on other nodes than the
@@ -312,7 +317,7 @@ kubectl -n example logs example-city-0 -c gc
 - **Events** on the `City` (`kubectl describe city`, `kubectl get events`), for what the Pod's log alone used to
   say, each written when it changes and not at every pass: `SeedFailed` (the identities or the seed fail),
   `RegisterFailed` (`gc register` fails, with the cause above), `CityNotOpen` (`gc` lists the city and cannot open
-  it) and `SupervisorRestarted` (the agent started `gc` again; the count is `status.supervisorRestarts`). All are
+  it) and `SupervisorRestarted` (the agent started `gc` again; the count is `status.supervisorRestarts`; a supervisor Pod that Kubernetes replaces is an event of the Pod, not of the `City`). All are
   `Warning`s. Waiting for Dolt and a foreign supervisor are not events: they go by themselves. Events are kept by
   the cluster for about an hour.
 - The Pod has three routes on port 8080: `/healthz` (liveness: 200 unless a live `gc` has not answered `/health`
@@ -344,8 +349,8 @@ kubectl -n example logs example-city-0 -c gc
 |---|---|
 | `Pending`, reason `NoDoltCluster` | there is no `DoltCluster` in the namespace: the operator never creates one |
 | `Pending`, reason `OnlyOneCityPerNamespace` | another `City` of the namespace holds the place; the oldest running one keeps it |
-| `Failed`, reason `InvalidSpec` | the message says which field: `cityMountPath` on a path of the operator, two `sessions.k8s.volumeMounts` on one path, `egressAllowedCIDRs` that is not a CIDR |
-| a session Pod stays `Pending`, `Multi-Attach error` in its events | the city volume is `ReadWriteOnce` and the Pod was placed on another node than the supervisor's: use `ReadWriteMany`, or keep the Pods on one node (section 4) |
+| `Failed`, reason `InvalidSpec` | the message says which field: `cityMountPath` on a path of the operator, two `sessions.k8s.volumeMounts` on one path, a mount below `/workspace` without the city volume or a prebaked image, `egressAllowedCIDRs` that is not a CIDR |
+| a session Pod stays in `ContainerCreating`, `Multi-Attach error` in its events | the city volume is `ReadWriteOnce` and the Pod was placed on another node than the supervisor's: use `ReadWriteMany`, or keep the Pods on one node (section 4) |
 | a session cannot write on `/workspace` | the Pod's user and `fsGroup` differ from the volume's: they follow `supervisor.podSecurityContext` (section 4), with a `gc` that knows `GC_K8S_RUN_AS_USER`, `GC_K8S_RUN_AS_GROUP` and `GC_K8S_FS_GROUP` |
 | what a session writes on `/workspace` is not in the supervisor's city | the session Pod copied the city instead of mounting it: the `gc` of the image does not know `GC_K8S_VOLUME_MOUNTS`, or `mountCityVolume` is `false` (`kubectl get pod <pod> -o yaml`, volumes) |
 | deleting the `City` leaves session Pods | the `gc` of the image does not know `GC_K8S_OWNER_REFERENCE` (a Pod made by an older `gc` has no owner): delete them by label, `kubectl delete pods -l app=gc-agent` |
@@ -409,15 +414,17 @@ Read from the code of `gc` v1.5.1 and `main` (`a34ec5761`). The run of `hack/e2e
 | Dolt account other than `root` | not needed in stage 1 | not needed in stage 1 |
 | `[daemon] session_reconciler = "v2"` | n/a | refuses `k8s` and `hybrid`: leave it unset |
 | `GC_K8S_RUN_AS_USER`, `GC_K8S_RUN_AS_GROUP`, `GC_K8S_FS_GROUP`: the user of the sessions' Pods (passed with the city volume) | **absent** | present |
-| `GC_K8S_VOLUME_MOUNTS`: JSON `[{"claim", "mount_path", "sub_path", "read_only"}]`; a volume on exactly `/workspace` holds the city | **absent** | **absent** (not upstream yet) |
-| `GC_K8S_OWNER_REFERENCE`: JSON `{"apiVersion", "kind", "name", "uid"}`, put in `metadata.ownerReferences` of each session Pod | **absent** | **absent** (not upstream yet) |
+| `GC_K8S_VOLUME_MOUNTS`: JSON `[{"claim", "mount_path", "sub_path", "read_only"}]`; a volume on exactly `/workspace` holds the city | **absent** | **absent** (not upstream yet); **present in the `ville/main` branch of the fork** of section 2 |
+| `GC_K8S_OWNER_REFERENCE`: JSON `{"apiVersion", "kind", "name", "uid"}`, put in `metadata.ownerReferences` of each session Pod | **absent** | **absent**; **not in the fork either**: it waits for a change of `gc` that is not merged |
 
-**The last two variables are not in any `gc` yet**, nor in the branch of the fork named in section 2 (they exist
-only in changes that are not merged): a `gc` that does not know a variable ignores it, so with the `gc` of this
-guide the sessions' Pods are made as before (a copy of the city in an `emptyDir`, no owner, the user of the image).
-The operator, the NetworkPolicies, the access mode and `cityMountPath` work all the same; what needs the variables
-is the shared city volume (`mountCityVolume`, `volumeMounts`) and the removal of the sessions' Pods with the `City`.
-`hack/e2e.sh` with `AGENT_POD` checks both and fails, naming the variable, on a `gc` that lacks one.
+**The last two variables are not in `gc` v1.5.1 nor in upstream `main`.** `GC_K8S_VOLUME_MOUNTS` is in the
+`ville/main` branch of the fork of section 2 (the copy of that branch on the public host may lag behind: look for
+`internal/config/k8s_volume_mounts.go`); `GC_K8S_OWNER_REFERENCE` is in no branch you can build yet, only in a change
+that is not merged. A `gc` that does not know a variable ignores it, so with such a `gc` the sessions' Pods are made as
+before (a copy of the city in an `emptyDir`, no owner, the user of the image). The operator, the NetworkPolicies, the
+access mode and `cityMountPath` work all the same; what needs the variables is the shared city volume
+(`mountCityVolume`, `volumeMounts`) and the removal of the sessions' Pods with the `City`. `hack/e2e.sh` with
+`AGENT_POD` checks both and fails, naming the variable, on a `gc` that lacks one.
 
 With `v1.5.1`, a city whose sessions need Secrets in their Pods has no `city.toml` way to say so; local sessions
 (`Hybrid` without `remoteMatch`) inherit the supervisor's environment and do not need it.

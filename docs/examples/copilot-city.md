@@ -159,8 +159,8 @@ Set the Pods' settings on the `City`:
 
 The operator also passes, by default, what Kubernetes does for these Pods: the city's volume on `/workspace` (what
 a session writes there, the supervisor reads), the user of the supervisor's Pod, and the `City` as their owner (deleting
-it removes them). Those need a `gc` that knows `GC_K8S_VOLUME_MOUNTS` and `GC_K8S_OWNER_REFERENCE`, which none does
-yet; with a `gc` that does not, they are ignored. The volume is `ReadWriteOnce` unless you say otherwise, so the Pods
+it removes them). Those need a `gc` that knows `GC_K8S_VOLUME_MOUNTS` and `GC_K8S_OWNER_REFERENCE`, which the `ville/main` branch of the fork knows for the first and nothing yet for
+the second; with a `gc` that does not know them, they are ignored. The volume is `ReadWriteOnce` unless you say otherwise, so the Pods
 must run on the supervisor's node (see "The city volume: access mode" in `docs/install.md`).
 
 A session Pod that `copilot` starts without a token was seen to stop on the question "Do you trust the files in

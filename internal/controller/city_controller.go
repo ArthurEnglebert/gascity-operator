@@ -253,7 +253,9 @@ func (r *CityReconciler) applyObjects(ctx context.Context, city *gascityv1alpha1
 
 // applyNetworkPolicies makes the city's NetworkPolicies match the spec, and
 // removes the ones this City made when the spec no longer wants them. A policy
-// of the same name that somebody else made is left alone.
+// that this City does not control is never removed; one of the same name that
+// has no owner is taken over when the spec wants it, like the other objects of
+// the city.
 func (r *CityReconciler) applyNetworkPolicies(ctx context.Context, city *gascityv1alpha1.City) error {
 	wanted := map[string]bool{}
 	for _, want := range CityNetworkPolicies(city, r.OperatorNamespace, r.APIServerHost) {
