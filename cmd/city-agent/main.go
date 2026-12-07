@@ -1,7 +1,9 @@
 // Command city-agent is the entry point of a city Pod.
 //
 //	city-agent run [flags]               seed, run and watch gc, serve the probes
-//	city-agent install <dest>            copy this binary to <dest> (init container)
+//	city-agent install [--mkdir D] <dest>
+//	                                     copy this binary to <dest> (init container),
+//	                                     after making the directory D if it is given
 //	city-agent git-credential [--dir D] <op>
 //	                                     git credential helper for the seed's Secret
 package main
@@ -63,11 +65,23 @@ func runAgent(args []string, stderr io.Writer) int {
 // install copies the running binary to dest, so that a city image that has no
 // agent can run it. The copy is atomic: the container never sees half a file.
 func install(args []string, stderr io.Writer) int {
-	if len(args) != 1 {
-		fmt.Fprintln(stderr, "usage: city-agent install <dest>")
+	fs := flag.NewFlagSet("install", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	mkdir := fs.String("mkdir", "", "a directory to make first (with its parents), as the user the init container runs as")
+	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	dest := args[0]
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "usage: city-agent install [--mkdir <dir>] <dest>")
+		return 2
+	}
+	dest := fs.Arg(0)
+	if *mkdir != "" {
+		if err := os.MkdirAll(*mkdir, 0o755); err != nil {
+			fmt.Fprintf(stderr, "city-agent: %v\n", err)
+			return 1
+		}
+	}
 	self, err := os.Executable()
 	if err != nil {
 		fmt.Fprintf(stderr, "city-agent: %v\n", err)
