@@ -189,6 +189,16 @@ func ValidateCitySpec(c *gascityv1alpha1.City) error {
 			return fmt.Errorf("spec.sessions.k8s.volumeMounts: subPath %q must be a relative, clean path inside the volume", m.SubPath)
 		}
 	}
+	// gc builds a pod that copies the city unless the city is in place there
+	// (a volume exactly on /workspace, or a prebaked image), and refuses at the
+	// start of its provider a mount below /workspace that the copy would cover.
+	if !c.Spec.Sessions.K8s.Prebaked && !seen[gascityv1alpha1.CityVolumeMountPath] {
+		for _, m := range sessionVolumeMounts(c) {
+			if strings.HasPrefix(m.MountPath, gascityv1alpha1.CityVolumeMountPath+"/") {
+				return fmt.Errorf("spec.sessions.k8s.volumeMounts: %s is below %s, but no volume holds the city there and the image is not prebaked: gc would copy the city over it; mount the city volume (mountCityVolume) or use a prebaked image (sessions.k8s.prebaked)", m.MountPath, gascityv1alpha1.CityVolumeMountPath)
+			}
+		}
+	}
 	for _, cidr := range c.Spec.Network.EgressAllowedCIDRs {
 		if _, _, err := net.ParseCIDR(cidr); err != nil {
 			return fmt.Errorf("spec.network.egressAllowedCIDRs: %q is not a CIDR", cidr)

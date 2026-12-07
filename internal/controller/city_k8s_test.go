@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -313,6 +314,21 @@ func TestValidateCitySpec(t *testing.T) {
 	for _, sp := range []string{"/abs", "../up", "..", "a/../b"} {
 		bad("subPath", vm(gascityv1alpha1.SessionVolumeMount{ClaimName: "c", MountPath: "/cache", SubPath: sp}))
 	}
+
+	// Below /workspace, gc copies the city over the mount unless the city is in
+	// place there: with the city volume, or a prebaked image, it is fine.
+	under := gascityv1alpha1.SessionVolumeMount{ClaimName: "cache", MountPath: "/workspace/cache"}
+	ok(vm(under)) // mountCityVolume is true: the city volume is on /workspace
+	bad("below /workspace", func(c *gascityv1alpha1.City) { noCity(c); vm(under)(c) })
+	ok(func(c *gascityv1alpha1.City) { noCity(c); c.Spec.Sessions.K8s.Prebaked = true; vm(under)(c) })
+	ok(func(c *gascityv1alpha1.City) {
+		noCity(c)
+		vm(gascityv1alpha1.SessionVolumeMount{ClaimName: "mine", MountPath: "/workspace"}, under)(c)
+	})
+	ok(func(c *gascityv1alpha1.City) {
+		noCity(c)
+		vm(gascityv1alpha1.SessionVolumeMount{ClaimName: "c", MountPath: "/workspaces"})(c)
+	})
 
 	cidr := func(v ...string) func(c *gascityv1alpha1.City) {
 		return func(c *gascityv1alpha1.City) { c.Spec.Network.EgressAllowedCIDRs = v }
@@ -630,6 +646,26 @@ func TestSessionOwnerReferenceIsTheStoredCity(t *testing.T) {
 	}
 	if err := k8s.Create(ctx, pod); err != nil {
 		t.Fatalf("the API server refuses a Pod that carries the reference: %v", err)
+	}
+}
+
+func TestMountBelowWorkspaceIsRefusedWithoutTheCity(t *testing.T) {
+	ns := newNamespace(t)
+	withDolt(t, ns)
+	e := newCityEnv()
+	c := gitCity(ns, "example-city")
+	c.Spec.Sessions.Provider = gascityv1alpha1.SessionProviderK8s
+	c.Spec.Sessions.K8s.MountCityVolume = ptr.To(false)
+	c.Spec.Sessions.K8s.VolumeMounts = []gascityv1alpha1.SessionVolumeMount{{ClaimName: "cache", MountPath: "/workspace/cache"}}
+	createCity(t, c)
+	e.reconcile(t, ns, "example-city")
+	got := getCity(t, ns, "example-city")
+	ready := cond(got, ConditionReady)
+	if got.Status.Phase != "Failed" || ready.Reason != ReasonInvalidSpec || !strings.Contains(ready.Message, "/workspace/cache") || !strings.Contains(ready.Message, "prebaked") {
+		t.Fatalf("status = %+v", got.Status)
+	}
+	if err := k8s.Get(context.Background(), key(ns, "example-city"), &appsv1.StatefulSet{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("a StatefulSet exists for a refused City: %v", err)
 	}
 }
 
