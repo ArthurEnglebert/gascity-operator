@@ -273,7 +273,7 @@ until_true "the Pod exists" 300 k get pod "$CITY-0"
 run kubectl -n "$NS" wait --for=condition=Ready "city/$CITY" --timeout="$TIMEOUT"
 
 # ---------------------------------------------------------------------------
-step "4. read the status" "phase Ready, conditions Ready, SupervisorRunning and StoreReachable all True, a gcVersion; two NetworkPolicies ($CITY-supervisor and $CITY-sessions), owned by the City; the volume claim with the access mode asked for"
+step "4. read the status" "phase Ready, conditions Ready, SupervisorRunning and StoreReachable all True, a gcVersion; two NetworkPolicies ($CITY-supervisor and $CITY-sessions), owned by the City; the volume claim with the access mode asked for; gc's pack cache on an emptyDir, not on the city volume"
 run kubectl -n "$NS" get city "$CITY"
 run kubectl -n "$NS" get networkpolicy "$CITY-supervisor" "$CITY-sessions"
 run kubectl -n "$NS" get pvc "data-$CITY-0" -o 'jsonpath={.spec.accessModes}{"\n"}'
@@ -290,6 +290,30 @@ if [ "$DRY" = 0 ]; then
   want_mode="${ACCESS_MODE:-ReadWriteOnce}"
   [ "$(k get pvc "data-$CITY-0" -o 'jsonpath={.spec.accessModes[0]}')" = "$want_mode" ] \
     || fail "the volume claim does not have the access mode $want_mode" "kubectl -n $NS get pvc data-$CITY-0 -o yaml"
+fi
+
+# gc's pack cache must be the node's disk, not the city volume (docs/install.md, "The pack cache"): on a network
+# file system gc fails every command for tens of seconds after each session creation. The cache directory must be
+# a mount point of its own, whose source is the Pod's emptyDir (the kubelet's "kubernetes.io~empty-dir"), whatever
+# file system the node's disk has; and gc's directory above it must belong to the user the Pod runs as (the
+# kubelet makes a missing mount point as root, and gc could not write its registry there).
+CACHE_DIR=/gc/home/.gc/cache
+cache_mount_source() {
+  k exec "$CITY-0" -c gc -- sh -c 'while read -r id parent dev root mp rest; do [ "$mp" = "$1" ] && echo "$root"; done < /proc/self/mountinfo; exit 0' sh "$CACHE_DIR"
+}
+cache_is_an_emptydir() { case "$(cache_mount_source)" in *kubernetes.io~empty-dir*) return 0 ;; *) return 1 ;; esac; }
+say "+ the cache directory $CACHE_DIR is mounted from an emptyDir, and /gc/home/.gc is the Pod's user's"
+if [ "$DRY" = 0 ]; then
+  cache_is_an_emptydir \
+    || fail "the pack cache $CACHE_DIR is not on an emptyDir (mount source: '$(cache_mount_source)')" \
+      "kubectl -n $NS get statefulset $CITY -o yaml (volumes: pack-cache; volumeMounts of the gc container)" \
+      "kubectl -n $NS exec $CITY-0 -c gc -- sh -c 'cat /proc/self/mountinfo'"
+  cache_fs="$(k exec "$CITY-0" -c gc -- stat -f -c %T "$CACHE_DIR")"
+  say "   the file system of $CACHE_DIR: $cache_fs; of /gc: $(k exec "$CITY-0" -c gc -- stat -f -c %T /gc)"
+  case "$cache_fs" in nfs*) fail "the pack cache is on a network file system ($cache_fs)" "kubectl -n $NS get statefulset $CITY -o yaml" ;; esac
+  [ "$(k exec "$CITY-0" -c gc -- sh -c 'echo "$(stat -c %u /gc/home/.gc) $(id -u)"' | tr -d '\r' | awk '{ print ($1 == $2) }')" = 1 ] \
+    || fail "/gc/home/.gc does not belong to the user the Pod runs as: gc cannot write its registry there" \
+      "kubectl -n $NS exec $CITY-0 -c gc -- ls -ld /gc/home/.gc" "the init container (--mkdir=/gc/home/.gc)"
 fi
 
 # ---------------------------------------------------------------------------

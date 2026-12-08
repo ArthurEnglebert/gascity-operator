@@ -22,6 +22,8 @@ import (
 //
 //	/gc/home                     HOME: gc's registry (HOME/.gc), git and Dolt
 //	                             identities, the local mayor's conversation
+//	/gc/home/.gc/cache           NOT on the volume: an emptyDir mounted over it
+//	                             (see CacheDir)
 //	/gc/cities/<cityName>        the city directory
 //	/gc/state/city-agent/seeded  the agent's own marker
 //	/gc/seed-tmp                 scratch for the clone, removed after the seed
@@ -34,6 +36,18 @@ const (
 	GitSecretDir    = "/secrets/git"
 	StateDir        = "/gc/state/city-agent"
 	SeedTmpDir      = "/gc/seed-tmp"
+
+	// GCDir is gc's own directory under HOME: the registry, the journal.
+	GCDir = HomeDir + "/.gc"
+	// CacheDir is gc's pack cache. It is an emptyDir, on the node's local disk,
+	// and not the city volume: gc deletes and rewrites the bundled packs' caches
+	// after every session creation, and on a network file system the scripts of
+	// the orders that run from that cache keep their files open, so the
+	// deletion fails and the cache stays without its marker for tens of seconds.
+	// The bundled packs are rebuilt from the binary when the Pod starts.
+	CacheDir = GCDir + "/cache"
+	// cacheVolume is the name of the emptyDir that holds CacheDir.
+	cacheVolume = "pack-cache"
 )
 
 // DoltTarget is where the city's database lives.
@@ -302,17 +316,26 @@ func CityStatefulSet(c *gascityv1alpha1.City, dolt DoltTarget, agentImage string
 		{Name: "data", MountPath: VolumeMountPath},
 		{Name: "run", MountPath: RuntimeDir},
 		{Name: "agent", MountPath: AgentDir},
+		{Name: cacheVolume, MountPath: CacheDir},
 	}
+	// The kubelet makes a missing directory of a nested mount point as root,
+	// inside the volume that holds it: GCDir must exist, and belong to the
+	// user the Pod runs as, before the cache is mounted under it, or gc could
+	// not write its registry and its journal there. The init container makes
+	// it first, which is why it mounts the city volume in every case.
+	mkdirs := []string{GCDir}
 	install := corev1.Container{
-		Name:    "install",
-		Image:   agentImage,
-		Command: []string{"/city-agent", "install", AgentBinary},
+		Name:  "install",
+		Image: agentImage,
 		SecurityContext: &corev1.SecurityContext{
 			AllowPrivilegeEscalation: ptr.To(false),
 			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
 			ReadOnlyRootFilesystem:   ptr.To(true),
 		},
-		VolumeMounts: []corev1.VolumeMount{{Name: "agent", MountPath: AgentDir}},
+		VolumeMounts: []corev1.VolumeMount{
+			{Name: "agent", MountPath: AgentDir},
+			{Name: "data", MountPath: VolumeMountPath},
+		},
 	}
 	if p := sup.CityMountPath; p != "" {
 		// The city directory, a second time, where the sessions' Pods see it.
@@ -320,10 +343,15 @@ func CityStatefulSet(c *gascityv1alpha1.City, dolt DoltTarget, agentImage string
 		// could not write the seed into: the init container makes it first,
 		// as the user the Pod runs as.
 		mounts = append(mounts, corev1.VolumeMount{Name: "data", MountPath: p, SubPath: CityDirInVolume(c)})
-		install.Command = []string{"/city-agent", "install", "--mkdir=" + VolumeMountPath + "/" + CityDirInVolume(c), AgentBinary}
-		install.VolumeMounts = append(install.VolumeMounts, corev1.VolumeMount{Name: "data", MountPath: VolumeMountPath})
+		mkdirs = append(mkdirs, VolumeMountPath+"/"+CityDirInVolume(c))
 	}
+	install.Command = []string{"/city-agent", "install"}
+	for _, d := range mkdirs {
+		install.Command = append(install.Command, "--mkdir="+d)
+	}
+	install.Command = append(install.Command, AgentBinary)
 	volumes := []corev1.Volume{
+		{Name: cacheVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		{Name: "run", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		{Name: "agent", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 	}

@@ -60,6 +60,38 @@ func TestInstallMakesTheDirectoryFirst(t *testing.T) {
 	}
 }
 
+func TestInstallMakesSeveralDirectories(t *testing.T) {
+	root := t.TempDir()
+	dest := filepath.Join(root, "opt", "city-agent")
+	home := filepath.Join(root, "gc", "home", ".gc")
+	city := filepath.Join(root, "gc", "cities", "example-city")
+	var out, errOut bytes.Buffer
+	if code := run([]string{"install", "--mkdir=" + home, "--mkdir", city, dest}, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	for _, d := range []string{home, city} {
+		if st, err := os.Stat(d); err != nil || !st.IsDir() {
+			t.Fatalf("%s was not made: %v", d, err)
+		}
+	}
+	// The cache directory is not made: it is the mount point of another volume.
+	if _, err := os.Stat(filepath.Join(home, "cache")); !os.IsNotExist(err) {
+		t.Fatalf("only the directories asked for are made: %v", err)
+	}
+	// A directory that cannot be made fails the step, and the binary is not installed.
+	blocked := filepath.Join(root, "file")
+	if err := os.WriteFile(blocked, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dest2 := filepath.Join(root, "opt2", "city-agent")
+	if code := run([]string{"install", "--mkdir=" + home, "--mkdir=" + filepath.Join(blocked, "sub"), dest2}, &out, &errOut); code != 1 {
+		t.Fatalf("exit %d, want 1", code)
+	}
+	if _, err := os.Stat(dest2); !os.IsNotExist(err) {
+		t.Fatalf("the binary was installed after a failed mkdir: %v", err)
+	}
+}
+
 func TestGitCredentialSubcommand(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "username"), []byte("u"), 0o600)

@@ -210,7 +210,7 @@ func TestCityStatefulSetShape(t *testing.T) {
 	gc := containerOf(sts)
 
 	if pod.InitContainers[0].Name != "install" || pod.InitContainers[0].Image != "registry.example.com/gascity-operator:test" ||
-		!reflect.DeepEqual(pod.InitContainers[0].Command, []string{"/city-agent", "install", "/opt/gascity/city-agent"}) {
+		!reflect.DeepEqual(pod.InitContainers[0].Command, []string{"/city-agent", "install", "--mkdir=/gc/home/.gc", "/opt/gascity/city-agent"}) {
 		t.Fatalf("init container = %+v", pod.InitContainers[0])
 	}
 	if !reflect.DeepEqual(gc.Command, []string{"/opt/gascity/city-agent"}) {
@@ -235,6 +235,9 @@ func TestCityStatefulSetShape(t *testing.T) {
 	mounts := map[string]corev1.VolumeMount{}
 	for _, m := range gc.VolumeMounts {
 		mounts[m.Name] = m
+	}
+	if mounts["pack-cache"].MountPath != "/gc/home/.gc/cache" || mounts["pack-cache"].SubPath != "" {
+		t.Fatalf("the pack cache is not an emptyDir mounted over the cache directory: %+v", mounts["pack-cache"])
 	}
 	if mounts["data"].MountPath != "/gc" || mounts["run"].MountPath != "/run/gc" || mounts["git-credentials"].MountPath != "/secrets/git" || !mounts["git-credentials"].ReadOnly {
 		t.Fatalf("mounts = %+v", mounts)
@@ -905,5 +908,76 @@ func TestCityFollowsAChangeOfImage(t *testing.T) {
 	e.reconcile(t, ns, "example-city")
 	if got := containerOf(getSTS(t, ns, "example-city")).Image; got != "registry.example.com/gascity-city:next" {
 		t.Fatalf("image = %s", got)
+	}
+}
+
+// A city that exists before the pack cache left the volume: its StatefulSet has
+// the old init command and no cache volume, and carries other volumes and a
+// hash from before. The next reconciliation brings it to the new shape and
+// keeps everything else it has.
+func TestCityWithoutThePackCacheIsUpdated(t *testing.T) {
+	ns := newNamespace(t)
+	withDolt(t, ns)
+	e := newCityEnv()
+	c := gitCity(ns, "example-city")
+	c.Spec.Source.Git.CredentialsSecretRef = &corev1.LocalObjectReference{Name: "git-creds"}
+	c.Spec.Supervisor.CityMountPath = "/workspace"
+	createCity(t, c)
+	e.reconcile(t, ns, "example-city")
+
+	// Take the StatefulSet back to what the previous release made.
+	sts := getSTS(t, ns, "example-city")
+	pod := &sts.Spec.Template.Spec
+	var volumes []corev1.Volume
+	for _, v := range pod.Volumes {
+		if v.Name != "pack-cache" {
+			volumes = append(volumes, v)
+		}
+	}
+	var mounts []corev1.VolumeMount
+	for _, m := range pod.Containers[0].VolumeMounts {
+		if m.Name != "pack-cache" {
+			mounts = append(mounts, m)
+		}
+	}
+	if len(volumes) != len(pod.Volumes)-1 || len(mounts) != len(pod.Containers[0].VolumeMounts)-1 {
+		t.Fatalf("the new StatefulSet has no pack-cache volume: %+v", pod.Volumes)
+	}
+	pod.Volumes, pod.Containers[0].VolumeMounts = volumes, mounts
+	pod.InitContainers[0].Command = []string{"/city-agent", "install", "--mkdir=/gc/cities/example-city", "/opt/gascity/city-agent"}
+	sts.Annotations[AnnotationSpecHash] = "from-the-previous-release"
+	if err := k8s.Update(context.Background(), sts); err != nil {
+		t.Fatal(err)
+	}
+
+	e.reconcile(t, ns, "example-city")
+	got := getSTS(t, ns, "example-city")
+	gpod := got.Spec.Template.Spec
+	names := map[string]corev1.Volume{}
+	for _, v := range gpod.Volumes {
+		names[v.Name] = v
+	}
+	for _, want := range []string{"run", "agent", "git-credentials", "pack-cache"} {
+		if _, ok := names[want]; !ok {
+			t.Errorf("volume %q is missing after the update: %+v", want, gpod.Volumes)
+		}
+	}
+	if names["pack-cache"].EmptyDir == nil {
+		t.Errorf("pack-cache is not an emptyDir: %+v", names["pack-cache"])
+	}
+	found := map[string]string{}
+	for _, m := range gpod.Containers[0].VolumeMounts {
+		found[m.Name+"@"+m.MountPath] = m.SubPath
+	}
+	for _, want := range []string{"data@/gc", "data@/workspace", "run@/run/gc", "agent@/opt/gascity", "git-credentials@/secrets/git", "pack-cache@/gc/home/.gc/cache"} {
+		if _, ok := found[want]; !ok {
+			t.Errorf("mount %q is missing after the update: %v", want, found)
+		}
+	}
+	if want := []string{"/city-agent", "install", "--mkdir=/gc/home/.gc", "--mkdir=/gc/cities/example-city", "/opt/gascity/city-agent"}; !reflect.DeepEqual(gpod.InitContainers[0].Command, want) {
+		t.Errorf("init command = %v, want %v", gpod.InitContainers[0].Command, want)
+	}
+	if len(got.Spec.VolumeClaimTemplates) != 1 || got.Spec.VolumeClaimTemplates[0].Name != "data" {
+		t.Errorf("the claim of the city volume changed: %+v", got.Spec.VolumeClaimTemplates)
 	}
 }

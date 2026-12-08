@@ -1,9 +1,9 @@
 // Command city-agent is the entry point of a city Pod.
 //
 //	city-agent run [flags]               seed, run and watch gc, serve the probes
-//	city-agent install [--mkdir D] <dest>
+//	city-agent install [--mkdir D]... <dest>
 //	                                     copy this binary to <dest> (init container),
-//	                                     after making the directory D if it is given
+//	                                     after making each directory D that is given
 //	city-agent git-credential [--dir D] <op>
 //	                                     git credential helper for the seed's Secret
 package main
@@ -67,17 +67,23 @@ func runAgent(args []string, stderr io.Writer) int {
 func install(args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("install", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	mkdir := fs.String("mkdir", "", "a directory to make first (with its parents), as the user the init container runs as")
+	var mkdirs []string
+	fs.Func("mkdir", "a directory to make first (with its parents), as the user the init container runs as; may be repeated", func(d string) error {
+		if d != "" {
+			mkdirs = append(mkdirs, d)
+		}
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(stderr, "usage: city-agent install [--mkdir <dir>] <dest>")
+		fmt.Fprintln(stderr, "usage: city-agent install [--mkdir <dir>]... <dest>")
 		return 2
 	}
 	dest := fs.Arg(0)
-	if *mkdir != "" {
-		if err := os.MkdirAll(*mkdir, 0o755); err != nil {
+	for _, d := range mkdirs {
+		if err := os.MkdirAll(d, 0o755); err != nil {
 			fmt.Fprintf(stderr, "city-agent: %v\n", err)
 			return 1
 		}
