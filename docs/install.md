@@ -219,6 +219,41 @@ has not been tried on a cluster.
 
 `mountCityVolume: false` removes the constraint, at the price of the copy.
 
+### The pack cache
+
+`gc` keeps the packs a city imports in a cache, `<HOME>/.gc/cache/repos`. The operator does **not** keep it on the
+city volume: it mounts an `emptyDir` (the node's disk, as large as the node allows) over `/gc/home/.gc/cache` in the
+supervisor's container, and the rest of `/gc/home/.gc` (the registry, the journal) stays on the volume. The reason
+is seen on a network file system (NFS): after every session creation `gc` deletes the caches of the built-in packs
+and writes them again, while the scripts of the orders that run from that cache hold their files open. On NFS an
+open file that is deleted becomes a `.nfsXXXX` file that cannot be removed (`device or resource busy`), the rewrite
+fails, and the cache has no marker for 20 to 80 seconds. During that time every `gc` command fails
+(`synthetic cache is invalid ... missing bundled pack cache marker`), orders fail or vanish, and sessions take 40 to
+66 seconds to start. On the node's disk there is no rewrite failure.
+
+The init container makes `/gc/home/.gc` on the volume before the cache is mounted under it, as the Pod's user: the
+kubelet would make it as root, and `gc` could not write its registry there. A city that exists already is updated
+at the next reconciliation (its other volumes are kept). What an old cache left on the volume is hidden under the
+mount and takes space until someone removes it, from a Pod that mounts the claim.
+
+The cache is empty after every restart of the Pod. The built-in packs are rebuilt from the binary the first time
+`gc` needs them, offline, as long as the city pins them at the canonical version of the `gc` in the image. An
+import from a real remote is **not** fetched again: the city fails to load with `remote import <source> is locked
+but not cached at <dir>; run "gc import install"`. `gc register` does not expand imports, so the agent registers
+the city all the same; the supervisor then retries the load by itself, after 10 s and then twice as long up to five
+minutes, and starts over when `city.toml` changes. Nothing fetches the import for it. Keep a city on this operator
+free of remote imports, or run `gc import install` in the Pod (network needed) after each restart.
+
+The sessions' Pods need no shared cache either, and the city must be written so that they need none:
+
+- pin the built-in imports on the canonical version of the `gc` of the image. `gc doctor` reports an older pin as
+  "superseded"; `gc doctor --fix` re-pins it offline, but it rewrites the whole `city.toml` and drops its comments;
+- import the city's own packs by path, not by a `file://` source with a pin: a pinned source is looked up in the
+  cache, and a path is not.
+
+`GC_HOME` is not passed to the sessions' Pods by the `gc` of `main`: they use the `HOME` of their image, and their
+cache is in the Pod, built from the binary there, which is why the two rules above are enough.
+
 ### NetworkPolicies
 
 By default the operator makes two NetworkPolicies for the city, owned by the `City` (`network.networkPolicy:
@@ -359,6 +394,8 @@ kubectl -n example logs example-city-0 -c gc
 | a session cannot write on `/workspace` | the Pod's user and `fsGroup` differ from the volume's: they follow `supervisor.podSecurityContext` (section 4), with a `gc` that knows `GC_K8S_RUN_AS_USER`, `GC_K8S_RUN_AS_GROUP` and `GC_K8S_FS_GROUP` |
 | what a session writes on `/workspace` is not in the supervisor's city | the session Pod copied the city instead of mounting it: the `gc` of the image does not know `GC_K8S_VOLUME_MOUNTS`, or `mountCityVolume` is `false` (`kubectl get pod <pod> -o yaml`, volumes) |
 | deleting the `City` leaves session Pods | the `gc` of the image does not know `GC_K8S_OWNER_REFERENCE` (a Pod made by an older `gc` has no owner): delete them by label, `kubectl delete pods -l app=gc-agent` |
+| orders that fail in waves after each session creation, sessions slow to start, `missing bundled pack cache marker` or `synthetic cache is invalid` in the log | the pack cache is on a network file system: a Pod made by an older operator keeps it on the city volume. Compare `df /gc/home/.gc/cache` with `df /gc` in the Pod: they must not be the same file system. See "The pack cache" in section 4 |
+| the city does not open after a restart, `remote import ... is locked but not cached` in the log | the city imports from a real remote, and the cache (an `emptyDir`) is empty after the restart: run `gc import install` in the Pod, or import the pack by path (section 4, "The pack cache") |
 | `Failed`, reason `ReservedEnv` | `supervisor.env` sets a name the operator owns (the message lists them, never their values) |
 | `Seeding` for a long time, `lastError` set | `kubectl logs example-city-0 -c gc`: the clone or `gc init` output is there. Private repository: `credentialsSecretRef`. `gc init --from` refuses some sources (a `city.toml` that reserves a bead prefix, for instance) |
 | `Degraded`, `lastError` "register failed" | `gc register` did not succeed and the supervisor does not list the city. The agent tries again every minute. Look at the log |
