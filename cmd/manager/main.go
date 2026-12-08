@@ -62,9 +62,12 @@ func main() {
 		// The operator reads no Secret and no Pod. Should a future change try,
 		// the read goes straight to the API server, where the operator's role
 		// refuses it, instead of starting an informer that would watch every
-		// Secret of the cluster.
+		// Secret of the cluster. ConfigMaps (the one that holds supervisor.toml)
+		// are read the same way, by name: the operator's role cannot list or
+		// watch them, and it keeps no copy of the cluster's ConfigMaps. Their
+		// drift is repaired by the periodic pass, not by a watch.
 		Client: client.Options{Cache: &client.CacheOptions{
-			DisableFor: []client.Object{&corev1.Secret{}, &corev1.Pod{}},
+			DisableFor: []client.Object{&corev1.Secret{}, &corev1.Pod{}, &corev1.ConfigMap{}},
 		}},
 	})
 	if err != nil {

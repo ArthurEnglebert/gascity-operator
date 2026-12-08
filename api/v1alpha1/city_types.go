@@ -40,6 +40,10 @@ const (
 	CityVolumeMountPath = "/workspace"
 )
 
+// SupervisorAPIPort is the port of the supervisor's API (gc's own default).
+// It is not a field: a peer, a Service and a policy all agree on it.
+const SupervisorAPIPort = 8372
+
 // CityDolt says which Dolt server and database the city uses.
 type CityDolt struct {
 	// ClusterRef names a DoltCluster of the same namespace. Empty means the
@@ -122,6 +126,68 @@ type CityStorageSpec struct {
 	AccessModes []corev1.PersistentVolumeAccessMode `json:"accessModes,omitempty"`
 }
 
+// SupervisorAPIPeer admits pods to the supervisor's API port. It has the
+// meaning of the two selectors of a NetworkPolicy peer: podSelector alone
+// selects pods of the city's namespace, namespaceSelector alone selects every
+// pod of the namespaces it matches, both select the pods that match podSelector
+// in the namespaces that match namespaceSelector. An empty selector matches
+// everything it can.
+// +kubebuilder:validation:XValidation:rule="has(self.podSelector) || has(self.namespaceSelector)",message="a peer sets podSelector, namespaceSelector or both"
+type SupervisorAPIPeer struct {
+	// +optional
+	PodSelector *metav1.LabelSelector `json:"podSelector,omitempty"`
+	// +optional
+	NamespaceSelector *metav1.LabelSelector `json:"namespaceSelector,omitempty"`
+}
+
+// SupervisorAPISpec opens the supervisor's API (port 8372) to other workloads.
+// It is absent by default: the API then listens on the Pod's loopback only,
+// nothing is created for it, and nothing changes for the city.
+//
+// Setting it makes the operator write the supervisor's supervisor.toml (bind on
+// every address, allowed_hosts from the Service's names, allow_mutations as
+// asked), expose the API by the Service <city>-api, and let only the peers
+// below reach its port. gc reads the file once, when it starts: changing
+// anything here restarts the supervisor's Pod.
+type SupervisorAPISpec struct {
+	// AllowMutations lets the API change things (register a city, change its
+	// configuration). The default is read-only. When it is true, set
+	// verifyKeySecretRef (the writes must then carry a signed grant) or
+	// allowUnverified (they need nothing but a route to the port): the
+	// supervisor refuses to start with neither, so the operator refuses the
+	// City first (condition Ready, reason InvalidSpec).
+	// +optional
+	AllowMutations bool `json:"allowMutations,omitempty"`
+
+	// VerifyKeySecretRef names a key of a Secret of the same namespace that
+	// holds the keys that verify the signed grants of writes, in the format of
+	// gc's write_auth_verify_key: "kid:base64" (the 32 bytes of an ed25519
+	// public key), several separated by commas. The kubelet hands it to the
+	// supervisor as GC_CITY_WRITE_PUBKEY; the operator never reads the
+	// Secret, and a Secret that does not exist keeps the Pod from starting
+	// (CreateContainerConfigError). It is used only when allowMutations is
+	// true, and then makes the supervisor refuse writes without a grant.
+	// +optional
+	VerifyKeySecretRef *corev1.SecretKeySelector `json:"verifyKeySecretRef,omitempty"`
+
+	// AllowUnverified acknowledges that writes carry no grant: every peer
+	// below, and everything else that reaches the port, can change the
+	// supervisor. It is exclusive with verifyKeySecretRef and has an effect
+	// only when allowMutations is true.
+	// +optional
+	AllowUnverified bool `json:"allowUnverified,omitempty"`
+
+	// Peers are the pods that may connect to the API port, and the only ones:
+	// the city's NetworkPolicy admits no one else to it. Empty means no one
+	// (the API is served and the Service exists, but nothing reaches it).
+	// The restriction is made by NetworkPolicy, so it holds only where the
+	// cluster enforces them and network.networkPolicy is not false.
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=atomic
+	// +optional
+	Peers []SupervisorAPIPeer `json:"peers,omitempty"`
+}
+
 // SupervisorSpec configures the Pod of the city's supervisor.
 type SupervisorSpec struct {
 	// Image holds gc, bd, dolt, git and tmux. It is required: the operator
@@ -189,6 +255,11 @@ type SupervisorSpec struct {
 	// +kubebuilder:default={}
 	// +optional
 	Identity Identity `json:"identity,omitempty"`
+
+	// API opens the supervisor's API to other workloads of the cluster.
+	// Absent (the default), the API stays on the Pod's loopback.
+	// +optional
+	API *SupervisorAPISpec `json:"api,omitempty"`
 }
 
 // K8sSessionSpec configures the Pods that gc creates for sessions.

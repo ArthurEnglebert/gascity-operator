@@ -353,6 +353,182 @@ spec:
               supervisor:
                 description: SupervisorSpec configures the Pod of the city's supervisor.
                 properties:
+                  api:
+                    description: |-
+                      API opens the supervisor's API to other workloads of the cluster.
+                      Absent (the default), the API stays on the Pod's loopback.
+                    properties:
+                      allowMutations:
+                        description: |-
+                          AllowMutations lets the API change things (register a city, change its
+                          configuration). The default is read-only. When it is true, set
+                          verifyKeySecretRef (the writes must then carry a signed grant) or
+                          allowUnverified (they need nothing but a route to the port): the
+                          supervisor refuses to start with neither, so the operator refuses the
+                          City first (condition Ready, reason InvalidSpec).
+                        type: boolean
+                      allowUnverified:
+                        description: |-
+                          AllowUnverified acknowledges that writes carry no grant: every peer
+                          below, and everything else that reaches the port, can change the
+                          supervisor. It is exclusive with verifyKeySecretRef and has an effect
+                          only when allowMutations is true.
+                        type: boolean
+                      peers:
+                        description: |-
+                          Peers are the pods that may connect to the API port, and the only ones:
+                          the city's NetworkPolicy admits no one else to it. Empty means no one
+                          (the API is served and the Service exists, but nothing reaches it).
+                          The restriction is made by NetworkPolicy, so it holds only where the
+                          cluster enforces them and network.networkPolicy is not false.
+                        items:
+                          description: |-
+                            SupervisorAPIPeer admits pods to the supervisor's API port. It has the
+                            meaning of the two selectors of a NetworkPolicy peer: podSelector alone
+                            selects pods of the city's namespace, namespaceSelector alone selects every
+                            pod of the namespaces it matches, both select the pods that match podSelector
+                            in the namespaces that match namespaceSelector. An empty selector matches
+                            everything it can.
+                          properties:
+                            namespaceSelector:
+                              description: |-
+                                A label selector is a label query over a set of resources. The result of matchLabels and
+                                matchExpressions are ANDed. An empty label selector matches all objects. A null
+                                label selector matches no objects.
+                              properties:
+                                matchExpressions:
+                                  description: matchExpressions is a list of label
+                                    selector requirements. The requirements are ANDed.
+                                  items:
+                                    description: |-
+                                      A label selector requirement is a selector that contains values, a key, and an operator that
+                                      relates the key and values.
+                                    properties:
+                                      key:
+                                        description: key is the label key that the
+                                          selector applies to.
+                                        type: string
+                                      operator:
+                                        description: |-
+                                          operator represents a key's relationship to a set of values.
+                                          Valid operators are In, NotIn, Exists and DoesNotExist.
+                                        type: string
+                                      values:
+                                        description: |-
+                                          values is an array of string values. If the operator is In or NotIn,
+                                          the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                          the values array must be empty. This array is replaced during a strategic
+                                          merge patch.
+                                        items:
+                                          type: string
+                                        type: array
+                                        x-kubernetes-list-type: atomic
+                                    required:
+                                    - key
+                                    - operator
+                                    type: object
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                                matchLabels:
+                                  additionalProperties:
+                                    type: string
+                                  description: |-
+                                    matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                    map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                    operator is "In", and the values array contains only "value". The requirements are ANDed.
+                                  type: object
+                              type: object
+                              x-kubernetes-map-type: atomic
+                            podSelector:
+                              description: |-
+                                A label selector is a label query over a set of resources. The result of matchLabels and
+                                matchExpressions are ANDed. An empty label selector matches all objects. A null
+                                label selector matches no objects.
+                              properties:
+                                matchExpressions:
+                                  description: matchExpressions is a list of label
+                                    selector requirements. The requirements are ANDed.
+                                  items:
+                                    description: |-
+                                      A label selector requirement is a selector that contains values, a key, and an operator that
+                                      relates the key and values.
+                                    properties:
+                                      key:
+                                        description: key is the label key that the
+                                          selector applies to.
+                                        type: string
+                                      operator:
+                                        description: |-
+                                          operator represents a key's relationship to a set of values.
+                                          Valid operators are In, NotIn, Exists and DoesNotExist.
+                                        type: string
+                                      values:
+                                        description: |-
+                                          values is an array of string values. If the operator is In or NotIn,
+                                          the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                                          the values array must be empty. This array is replaced during a strategic
+                                          merge patch.
+                                        items:
+                                          type: string
+                                        type: array
+                                        x-kubernetes-list-type: atomic
+                                    required:
+                                    - key
+                                    - operator
+                                    type: object
+                                  type: array
+                                  x-kubernetes-list-type: atomic
+                                matchLabels:
+                                  additionalProperties:
+                                    type: string
+                                  description: |-
+                                    matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                                    map is equivalent to an element of matchExpressions, whose key field is "key", the
+                                    operator is "In", and the values array contains only "value". The requirements are ANDed.
+                                  type: object
+                              type: object
+                              x-kubernetes-map-type: atomic
+                          type: object
+                          x-kubernetes-validations:
+                          - message: a peer sets podSelector, namespaceSelector or
+                              both
+                            rule: has(self.podSelector) || has(self.namespaceSelector)
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-type: atomic
+                      verifyKeySecretRef:
+                        description: |-
+                          VerifyKeySecretRef names a key of a Secret of the same namespace that
+                          holds the keys that verify the signed grants of writes, in the format of
+                          gc's write_auth_verify_key: "kid:base64" (the 32 bytes of an ed25519
+                          public key), several separated by commas. The kubelet hands it to the
+                          supervisor as GC_CITY_WRITE_PUBKEY; the operator never reads the
+                          Secret, and a Secret that does not exist keeps the Pod from starting
+                          (CreateContainerConfigError). It is used only when allowMutations is
+                          true, and then makes the supervisor refuse writes without a grant.
+                        properties:
+                          key:
+                            description: The key of the secret to select from.  Must
+                              be a valid secret key.
+                            type: string
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                          optional:
+                            description: Specify whether the Secret or its key must
+                              be defined
+                            type: boolean
+                        required:
+                        - key
+                        type: object
+                        x-kubernetes-map-type: atomic
+                    type: object
                   cityMountPath:
                     description: |-
                       CityMountPath is a second path, in the supervisor's container, where the
