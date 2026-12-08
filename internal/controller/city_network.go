@@ -31,6 +31,56 @@ func networkPolicyEnabled(c *gascityv1alpha1.City) bool {
 	return p == nil || *p
 }
 
+// supervisorIngressRules are the supervisor Pod's ingress rules.
+//
+// Without spec.supervisor.api the Pod is open to every Pod of its namespace on
+// every port, as it always was: nothing listens on the Pod's address but the
+// agent's port, since the supervisor's API is on the loopback.
+//
+// With it, the API listens on the Pod's address, and "every port" would admit
+// every Pod of the namespace, the sessions' included, to an API that may
+// accept writes (policies add up: no other policy can take that back). The
+// namespace is then admitted on the agent's port only, and the API port is
+// admitted to the peers of the field, and to no one else. What the sessions'
+// Pods reach in the supervisor's Pod is the agent's port at most: gc listens
+// on no other port of the Pod's address (docs/install.md says how that was
+// established), and nothing in a session's Pod holds the supervisor's address.
+func supervisorIngressRules(c *gascityv1alpha1.City, operatorNamespace string) []networkingv1.NetworkPolicyIngressRule {
+	tcp := corev1.ProtocolTCP
+	sameNamespace := networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{}}
+	agentPort := intstr.FromInt32(AgentPort)
+
+	same := networkingv1.NetworkPolicyIngressRule{From: []networkingv1.NetworkPolicyPeer{sameNamespace}}
+	api := apiSpec(c)
+	if api != nil {
+		same.Ports = []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &agentPort}}
+	}
+	rules := []networkingv1.NetworkPolicyIngressRule{same}
+	if operatorNamespace != "" && operatorNamespace != c.Namespace {
+		rules = append(rules, networkingv1.NetworkPolicyIngressRule{
+			From: []networkingv1.NetworkPolicyPeer{{
+				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": operatorNamespace}},
+			}},
+			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &agentPort}},
+		})
+	}
+	if api != nil && len(api.Peers) > 0 {
+		apiPort := intstr.FromInt32(gascityv1alpha1.SupervisorAPIPort)
+		var from []networkingv1.NetworkPolicyPeer
+		for _, p := range api.Peers {
+			from = append(from, networkingv1.NetworkPolicyPeer{
+				PodSelector:       p.PodSelector.DeepCopy(),
+				NamespaceSelector: p.NamespaceSelector.DeepCopy(),
+			})
+		}
+		rules = append(rules, networkingv1.NetworkPolicyIngressRule{
+			From:  from,
+			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &apiPort}},
+		})
+	}
+	return rules
+}
+
 // CityNetworkPolicies builds the NetworkPolicies of a city, or none when the
 // spec turns them off.
 //
@@ -55,16 +105,7 @@ func CityNetworkPolicies(c *gascityv1alpha1.City, operatorNamespace, apiServerHo
 	tcp, udp := corev1.ProtocolTCP, corev1.ProtocolUDP
 	sameNamespace := networkingv1.NetworkPolicyPeer{PodSelector: &metav1.LabelSelector{}}
 
-	supervisorIngress := []networkingv1.NetworkPolicyIngressRule{{From: []networkingv1.NetworkPolicyPeer{sameNamespace}}}
-	if operatorNamespace != "" && operatorNamespace != c.Namespace {
-		agentPort := intstr.FromInt32(AgentPort)
-		supervisorIngress = append(supervisorIngress, networkingv1.NetworkPolicyIngressRule{
-			From: []networkingv1.NetworkPolicyPeer{{
-				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": operatorNamespace}},
-			}},
-			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &agentPort}},
-		})
-	}
+	supervisorIngress := supervisorIngressRules(c, operatorNamespace)
 	sessionsIngress := []networkingv1.NetworkPolicyIngressRule{{From: []networkingv1.NetworkPolicyPeer{sameNamespace}}}
 
 	var egress []networkingv1.NetworkPolicyEgressRule
