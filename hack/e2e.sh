@@ -58,6 +58,11 @@
 #   --dry-run         print the commands, run nothing (kubectl is not even called).
 #   --keep            do not remove anything at the end.
 #
+# On a cluster that already runs cities: step 1 applies the installation with
+# OPERATOR_IMAGE, so the running operator changes image and reconciles every
+# City with it; the last step keeps the installation as long as another
+# namespace has a City or a DoltCluster.
+#
 # Run it with a kubectl context that points at a cluster you can break: it
 # installs CRDs and a ClusterRole, and deletes them at the end.
 
@@ -474,7 +479,15 @@ run kubectl -n "$NS" delete doltcluster "$DOLT" --wait=true
 # Deleting a StatefulSet keeps its volumes: remove them by name.
 run kubectl -n "$NS" delete pvc "data-$CITY-0" "dolt-data-$DOLT-dolt-0" --ignore-not-found
 run kubectl delete namespace "$NS" --wait=true
-runsh "sed 's#gascity-operator:dev#${OPERATOR_IMAGE}#g' '${HERE}/dist/install.yaml' | kubectl delete --ignore-not-found -f -"
-run kubectl get crd cities.gascity.com doltclusters.gascity.com --ignore-not-found
+# Removing the installation removes the CRDs, and with them every City and
+# DoltCluster of the cluster: never do it while another namespace has one.
+others=""
+[ "$DRY" = 1 ] || others="$(kubectl get cities.gascity.com,doltclusters.gascity.com -A -o name 2>/dev/null | head -n 1)"
+if [ -n "$others" ]; then
+  say "The installation is kept: this cluster has other City or DoltCluster objects, which removing the CRDs would delete."
+else
+  runsh "sed 's#gascity-operator:dev#${OPERATOR_IMAGE}#g' '${HERE}/dist/install.yaml' | kubectl delete --ignore-not-found -f -"
+  run kubectl get crd cities.gascity.com doltclusters.gascity.com --ignore-not-found
+fi
 say ""
 say "Done: the stage 1 scenario ran to the end."
