@@ -8,3 +8,24 @@ spec:
       url: https://git.example.com/team/example-city.git
   supervisor:
     image: registry.example.com/gascity-city:latest
+    # The city's volume. ReadWriteOnce (the default) keeps the supervisor and the
+    # sessions' Pods on one node; ReadWriteMany lets them spread, with a storage
+    # class that provides it. Immutable once the City exists.
+    # storage:
+    #   storageClassName: shared
+    #   accessModes: [ReadWriteMany]
+    # The same city directory, also at this path in the supervisor's container,
+    # for a city whose configuration holds absolute paths under /workspace.
+    # cityMountPath: /workspace
+  # sessions:
+  #   provider: Hybrid
+  #   remoteMatch: worker      # the sessions whose name contains this run as Pods
+  #   k8s:
+  #     mountCityVolume: true  # the default: the Pods mount the city's volume on /workspace
+  #     volumeMounts:          # more claims of the namespace, for the Pods
+  #       - claimName: build-cache
+  #         mountPath: /cache
+  # network:
+  #   networkPolicy: true      # the default: one policy for the supervisor, one for the sessions
+  #   egressAllowedCIDRs:      # when set, the Pods may connect only to these, DNS, the namespace and the API
+  #     - 192.0.2.0/24

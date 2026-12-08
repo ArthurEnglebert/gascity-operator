@@ -32,6 +32,14 @@ const (
 	MaxCityNameLength    = 52
 )
 
+// Paths in the Pods.
+const (
+	// CityVolumeMountPath is where the Pods of sessions see the city when the
+	// operator mounts the city volume in them. It is also the path gc expects
+	// for a volume that holds the whole city.
+	CityVolumeMountPath = "/workspace"
+)
+
 // CityDolt says which Dolt server and database the city uses.
 type CityDolt struct {
 	// ClusterRef names a DoltCluster of the same namespace. Empty means the
@@ -95,6 +103,25 @@ type Identity struct {
 	Email string `json:"email,omitempty"`
 }
 
+// CityStorageSpec is the single volume of a city: the size and class of every
+// volume, and how Pods may mount it.
+type CityStorageSpec struct {
+	StorageSpec `json:",inline"`
+
+	// AccessModes of the volume claim. ReadWriteOnce (the default) lets every
+	// Pod that mounts the volume run on the node the volume is attached to:
+	// the supervisor and, when the sessions mount the city volume, their Pods.
+	// ReadWriteMany lets them run on any node, and needs a storage class that
+	// provides it.
+	// +kubebuilder:default={ReadWriteOnce}
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=2
+	// +kubebuilder:validation:items:Enum=ReadWriteOnce;ReadWriteMany
+	// +listType=set
+	// +optional
+	AccessModes []corev1.PersistentVolumeAccessMode `json:"accessModes,omitempty"`
+}
+
 // SupervisorSpec configures the Pod of the city's supervisor.
 type SupervisorSpec struct {
 	// Image holds gc, bd, dolt, git and tmux. It is required: the operator
@@ -127,7 +154,19 @@ type SupervisorSpec struct {
 	// +kubebuilder:default={}
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="storage is immutable"
 	// +optional
-	Storage StorageSpec `json:"storage,omitempty"`
+	Storage CityStorageSpec `json:"storage,omitempty"`
+
+	// CityMountPath is a second path, in the supervisor's container, where the
+	// city directory (the same volume, the same sub-directory as the sessions'
+	// Pods get) is mounted. Set it when the city's configuration holds absolute
+	// paths that the sessions' Pods see under /workspace: the supervisor then
+	// finds the same files at the same path. It must be absolute and clean, and
+	// must not be, hold or lie inside a path of the operator: /, /gc, /run/gc,
+	// /opt/gascity, /secrets/git. Empty means no second mount.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^/`
+	// +optional
+	CityMountPath string `json:"cityMountPath,omitempty"`
 
 	// PodSecurityContext replaces the default (user and group 10001, fsGroup
 	// 10001, RuntimeDefault seccomp).
@@ -179,6 +218,52 @@ type K8sSessionSpec struct {
 	// +kubebuilder:validation:MaxItems=16
 	// +optional
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
+	// MountCityVolume says whether the Pods of sessions mount the city's own
+	// volume, on /workspace, at the city's sub-directory (the operator passes
+	// GC_K8S_VOLUME_MOUNTS). A volume mounted there holds the city: gc copies
+	// nothing into the Pod, and what a session writes under /workspace is what
+	// the supervisor reads. The default is true because that is what makes a
+	// session Pod see the same city as the supervisor, the same Dolt-backed
+	// work and the same files, without a copy that drifts. Set it to false to
+	// keep the copy in an emptyDir, which gc makes for each Pod.
+	// It matters only when sessions run as Pods (K8s, or Hybrid with remoteMatch).
+	// +kubebuilder:default=true
+	// +optional
+	MountCityVolume *bool `json:"mountCityVolume,omitempty"`
+
+	// VolumeMounts are more volume claims for the Pods of sessions, passed to
+	// gc as the rest of GC_K8S_VOLUME_MOUNTS. The claims must exist in the
+	// city's namespace; the operator does not create them.
+	// +kubebuilder:validation:MaxItems=16
+	// +listType=map
+	// +listMapKey=mountPath
+	// +optional
+	VolumeMounts []SessionVolumeMount `json:"volumeMounts,omitempty"`
+}
+
+// SessionVolumeMount mounts a PersistentVolumeClaim in the Pods of sessions.
+// The names are the ones of a Kubernetes volume mount (mountPath, subPath,
+// readOnly) and of a claim volume source (claimName).
+type SessionVolumeMount struct {
+	// ClaimName is the PersistentVolumeClaim, in the city's namespace.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	ClaimName string `json:"claimName"`
+
+	// MountPath is where the claim is mounted in the session's container:
+	// absolute and clean.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^/`
+	MountPath string `json:"mountPath"`
+
+	// SubPath is a relative directory of the volume to mount.
+	// +optional
+	SubPath string `json:"subPath,omitempty"`
+
+	// ReadOnly mounts the volume read-only. gc refuses it on /workspace.
+	// +optional
+	ReadOnly bool `json:"readOnly,omitempty"`
 }
 
 // SessionsSpec configures how sessions run.
@@ -197,6 +282,28 @@ type SessionsSpec struct {
 
 	// +optional
 	K8s K8sSessionSpec `json:"k8s,omitempty"`
+}
+
+// CityNetworkSpec configures the network of the city's Pods.
+type CityNetworkSpec struct {
+	// NetworkPolicy says whether the operator creates the city's NetworkPolicies
+	// (one for the supervisor's Pod, one for the Pods of sessions): they accept
+	// connections only from the Pods of their namespace and, on the agent's
+	// port, from the operator. It has no effect in a cluster that does not
+	// enforce NetworkPolicies. Set it to false to write your own.
+	// +kubebuilder:default=true
+	// +optional
+	NetworkPolicy *bool `json:"networkPolicy,omitempty"`
+
+	// EgressAllowedCIDRs, when not empty, limits what the city's Pods may
+	// connect to: these ranges, DNS (port 53), the Pods of the city's namespace
+	// and the cluster's API. Empty (the default) leaves the egress free. Git
+	// hosts and the model provider's API must be in the list: they are outside
+	// the cluster.
+	// +kubebuilder:validation:MaxItems=64
+	// +listType=set
+	// +optional
+	EgressAllowedCIDRs []string `json:"egressAllowedCIDRs,omitempty"`
 }
 
 // CitySpec is the desired state of a City.
@@ -221,6 +328,10 @@ type CitySpec struct {
 	// +kubebuilder:default={}
 	// +optional
 	Sessions SessionsSpec `json:"sessions,omitempty"`
+
+	// +kubebuilder:default={}
+	// +optional
+	Network CityNetworkSpec `json:"network,omitempty"`
 }
 
 // CityStatus is the observed state of a City.
@@ -241,7 +352,9 @@ type CityStatus struct {
 	GCVersion string `json:"gcVersion,omitempty"`
 
 	// LastError is the last error the city agent reported, in words the agent
-	// composed itself (never the output of a command).
+	// composed itself. The only text that comes from a command is one bounded
+	// line of the reason gc gives: for a city it lists but cannot open, and for
+	// a gc register that fails (credentials of URLs removed).
 	// +optional
 	LastError string `json:"lastError,omitempty"`
 

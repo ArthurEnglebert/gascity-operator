@@ -8,11 +8,13 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -32,6 +34,15 @@ type CityReconciler struct {
 	AgentImage string
 	Prober     StoreProber
 	Reader     AgentStateReader
+	// OperatorNamespace is where the operator runs: the city's NetworkPolicy
+	// lets it reach the agent's port. Empty means no such rule.
+	OperatorNamespace string
+	// APIServerHost is the address of the cluster's API Service as the
+	// operator sees it (KUBERNETES_SERVICE_HOST). It is added to the egress
+	// of a city that limits it.
+	APIServerHost string
+	// Recorder writes the events on the City. Nil means none.
+	Recorder events.EventRecorder
 	// Now is injectable for tests.
 	Now func() time.Time
 }
@@ -49,6 +60,8 @@ type CityReconciler struct {
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=gascity-supervisor
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 
 const requeueCity = 15 * time.Second
 
@@ -82,6 +95,10 @@ func (r *CityReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			"spec.supervisor.env sets names the operator owns: "+strings.Join(names, ", "))
 	}
 
+	if err := ValidateCitySpec(city); err != nil {
+		return r.refuse(ctx, city, gascityv1alpha1.CityPhaseFailed, ReasonInvalidSpec, err.Error())
+	}
+
 	dc, reason, msg, err := r.resolveDolt(ctx, city)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -106,8 +123,17 @@ func (r *CityReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	storeErr := r.Prober.Probe(ctx, target.Host, target.Port)
 	state, agentErr := r.Reader.Read(ctx, city)
 
+	prevErr, prevRestarts := city.Status.LastError, city.Status.SupervisorRestarts
 	r.fillStatus(city, sts, storeErr, state, agentErr)
-	return ctrl.Result{RequeueAfter: requeueCity}, r.Status().Update(ctx, city)
+	if err := r.Status().Update(ctx, city); err != nil {
+		return ctrl.Result{RequeueAfter: requeueCity}, err
+	}
+	// Events only for what changed since the status that was stored, and only
+	// once that status is stored: a pass that is repeated says nothing twice.
+	if state != nil && agentErr == nil {
+		r.emitEvents(city, state, prevErr, prevRestarts)
+	}
+	return ctrl.Result{RequeueAfter: requeueCity}, nil
 }
 
 // winner returns the City that keeps the namespace's place. A City holds it
@@ -218,7 +244,50 @@ func (r *CityReconciler) applyObjects(ctx context.Context, city *gascityv1alpha1
 		return err
 	}
 
+	if err := r.applyNetworkPolicies(ctx, city); err != nil {
+		return err
+	}
+
 	return applyStatefulSet(ctx, r.Client, r.Scheme, city, CityStatefulSet(city, target, r.AgentImage))
+}
+
+// applyNetworkPolicies makes the city's NetworkPolicies match the spec, and
+// removes the ones this City made when the spec no longer wants them. A policy
+// that this City does not control is never removed; one of the same name that
+// has no owner is taken over when the spec wants it, like the other objects of
+// the city.
+func (r *CityReconciler) applyNetworkPolicies(ctx context.Context, city *gascityv1alpha1.City) error {
+	wanted := map[string]bool{}
+	for _, want := range CityNetworkPolicies(city, r.OperatorNamespace, r.APIServerHost) {
+		want := want
+		wanted[want.Name] = true
+		np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: want.Name, Namespace: want.Namespace}}
+		if err := upsert(ctx, r.Client, r.Scheme, city, np, func() {
+			np.Labels = want.Labels
+			np.Spec = want.Spec
+		}); err != nil {
+			return err
+		}
+	}
+	for _, name := range []string{SupervisorNetworkPolicyName(city.Name), SessionsNetworkPolicyName(city.Name)} {
+		if wanted[name] {
+			continue
+		}
+		np := &networkingv1.NetworkPolicy{}
+		err := r.Get(ctx, types.NamespacedName{Namespace: city.Namespace, Name: name}, np)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if metav1.IsControlledBy(np, city) {
+			if err := r.Delete(ctx, np); err != nil && !apierrors.IsNotFound(err) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // fillStatus writes phase, conditions and what the agent reported.
@@ -271,5 +340,6 @@ func (r *CityReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Owns(&corev1.Service{}).
 		Owns(&corev1.ServiceAccount{}).
 		Owns(&rbacv1.RoleBinding{}).
+		Owns(&networkingv1.NetworkPolicy{}).
 		Complete(r)
 }

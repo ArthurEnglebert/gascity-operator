@@ -375,6 +375,45 @@ func TestRegisterNonZeroExitTolerated(t *testing.T) {
 	}
 }
 
+// A failed gc register says why: the last useful line of what gc printed, not
+// only its exit code.
+func TestRegisterErrorCarriesTheCause(t *testing.T) {
+	for _, c := range []struct {
+		name, output, want string
+		absent             string
+	}{
+		{"the reason is the last line",
+			"registering /gc/cities/example-city\nloading city.toml: parsing config: toml: line 334: expected value\n\n",
+			"gc register exited with code 1: loading city.toml: parsing config: toml: line 334: expected value", ""},
+		{"a rule after it is skipped", "gc: cannot register: city.toml is invalid\n----------\n", "gc register exited with code 1: gc: cannot register: city.toml is invalid", ""},
+		{"credentials of a URL are removed", "fatal: cannot read https://user:s3cr3t-tok@git.example.com/x.git\n",
+			"gc register exited with code 1: fatal: cannot read https://***@git.example.com/x.git", "s3cr3t-tok"},
+		{"no output, no cause", "", "gc register exited with code 1", ""},
+		{"colours are dropped", "\x1b[31merror:\x1b[0m the city is locked\n", "gc register exited with code 1: error: the city is locked", "\x1b"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			env := map[string]string{"FAKE_GC_REGISTER_EXIT": "1"}
+			if c.output != "" {
+				env["FAKE_GC_REGISTER_OUTPUT"] = c.output
+			}
+			e := newStepsEnv(t, env)
+			err := e.steps.Register(context.Background())
+			if err == nil || err.Error() != c.want {
+				t.Fatalf("Register() = %v\nwant %q", err, c.want)
+			}
+			if c.absent != "" && strings.Contains(err.Error(), c.absent) {
+				t.Fatalf("the error holds %q: %v", c.absent, err)
+			}
+		})
+	}
+
+	// A register that succeeds is silent, whatever it printed.
+	e := newStepsEnv(t, map[string]string{"FAKE_GC_REGISTER_OUTPUT": "warning: something\n"})
+	if err := e.steps.Register(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestIdentitiesCreateHome(t *testing.T) {
 	e := newStepsEnv(t, nil)
 	home := filepath.Join(t.TempDir(), "gc", "home")

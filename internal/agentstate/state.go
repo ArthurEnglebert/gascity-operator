@@ -3,10 +3,11 @@
 //
 // The document carries names, booleans, counters, a version and one message
 // that the agent composed itself. It never carries the output of a command (a
-// git error can quote a URL with a token) or the body of a gc response. The one
-// outside text in the message is the reason gc gives for a city it cannot open
-// (the "error" of that city on /v0/cities): the agent puts it on one line,
-// removes the credentials of any URL and cuts it to a few hundred characters.
+// git error can quote a URL with a token) or the body of a gc response. The two
+// outside texts in the message are the reason gc gives for a city it cannot open
+// (the "error" of that city on /v0/cities) and the last useful line of a failed
+// gc register: the agent puts each on one line, removes the credentials of any
+// URL and cuts it to a few hundred characters.
 package agentstate
 
 import "time"
@@ -21,6 +22,17 @@ const (
 	PhaseStarting = "Starting"
 	// PhaseOpen: the supervisor routes the city.
 	PhaseOpen = "Open"
+)
+
+// Where a LastError comes from: the step of the agent that set it.
+const (
+	ErrorSourceStore    = "store"    // waiting for the Dolt server
+	ErrorSourceIdentity = "identity" // setting the git and Dolt identities
+	ErrorSourceSeed     = "seed"     // creating the city directory
+	ErrorSourceRegister = "register" // gc register
+	ErrorSourceGC       = "gc"       // gc supervisor run could not start, or exited
+	ErrorSourceCity     = "city"     // gc lists the city but cannot open it
+	ErrorSourceForeign  = "foreign"  // another gc supervisor run holds the place
 )
 
 // State is the document served on /state.
@@ -48,6 +60,10 @@ type State struct {
 	// LastError is the last error, in words the agent composed (and, for a city
 	// that does not open, a bounded excerpt of the reason gc gives).
 	LastError string `json:"lastError,omitempty"`
+	// LastErrorSource is the step that LastError comes from (one of the
+	// ErrorSource constants); empty when there is no error, or from an agent
+	// that does not say.
+	LastErrorSource string `json:"lastErrorSource,omitempty"`
 	// UpdatedAt is when the agent last refreshed the document.
 	UpdatedAt time.Time `json:"updatedAt"`
 }

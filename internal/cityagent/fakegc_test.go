@@ -43,6 +43,9 @@ import (
 //	                    supervisor: "term" waits until the running one is stopping,
 //	                    "delay" waits for the witness "go", then FAKE_GC_REGISTER_DELAY_MS. The witness
 //	                    "spawned" says it did.
+//	FAKE_GC_REGISTER_OUTPUT
+//	                    `register` prints this text on its standard error (with
+//	                    FAKE_GC_REGISTER_EXIT, the exit code it ends with)
 //	FAKE_GC_CITY_ERROR  the city fails to load: /v0/cities carries this text in
 //	                    the "error" field of the city and its route stays 404,
 //	                    until the test creates "healed" in FAKE_GC_DIR
@@ -89,6 +92,9 @@ func fakeMain(args []string) int {
 		return fakeInit(args)
 	case "register":
 		_ = os.WriteFile(filepath.Join(dir, "registered"), nil, 0o644)
+		if out := os.Getenv("FAKE_GC_REGISTER_OUTPUT"); out != "" {
+			fmt.Fprint(os.Stderr, out)
+		}
 		if mode := os.Getenv("FAKE_GC_REGISTER_SPAWN"); mode != "" {
 			return fakeRegisterSpawn(dir, mode)
 		}

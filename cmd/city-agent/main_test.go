@@ -30,6 +30,36 @@ func TestInstallCopiesTheBinaryAtomically(t *testing.T) {
 	}
 }
 
+func TestInstallMakesTheDirectoryFirst(t *testing.T) {
+	root := t.TempDir()
+	dest := filepath.Join(root, "opt", "city-agent")
+	dir := filepath.Join(root, "gc", "cities", "example-city")
+	var out, errOut bytes.Buffer
+	if code := run([]string{"install", "--mkdir=" + dir, dest}, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut.String())
+	}
+	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+		t.Fatalf("the directory was not made: %v", err)
+	}
+	if _, err := os.Stat(dest); err != nil {
+		t.Fatalf("the binary was not installed: %v", err)
+	}
+	// Already there: not an error, and nothing in it is touched.
+	if err := os.WriteFile(filepath.Join(dir, "city.toml"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"install", "--mkdir", dir, dest}, &out, &errOut); code != 0 {
+		t.Fatalf("second run: exit %d: %s", code, errOut.String())
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "city.toml")); string(b) != "x" {
+		t.Fatal("the existing directory was touched")
+	}
+	// Without the option, the directory is not made; usage errors stay usage errors.
+	if run([]string{"install"}, &out, &errOut) != 2 || run([]string{"install", "a", "b"}, &out, &errOut) != 2 {
+		t.Fatal("bad usage must exit 2")
+	}
+}
+
 func TestGitCredentialSubcommand(t *testing.T) {
 	dir := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dir, "username"), []byte("u"), 0o600)

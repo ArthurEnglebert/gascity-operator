@@ -43,6 +43,14 @@ spec:
 
 One `City` and one `DoltCluster` per namespace. A second one is refused, with a condition that says so.
 
+The operator describes and Kubernetes does: it starts the supervisor only, and tells `gc` by environment
+variables what the sessions' Pods need (the city's volume on `/workspace`, the user of the supervisor, the `City`
+as their owner, so that deleting it removes them). It also makes the city's NetworkPolicies (two, on by default),
+writes events on the `City`, and lets you choose the volume's access mode. The sessions' volume and owner need a
+`gc` that knows `GC_K8S_VOLUME_MOUNTS` (in the `ville/main` branch of the fork) and `GC_K8S_OWNER_REFERENCE` (in no
+branch yet): see
+[docs/install.md](docs/install.md).
+
 ## Quick start
 
 ```sh
@@ -83,7 +91,7 @@ example-city   Ready   True    v1.5.1   12m
 `phase` is `Pending`, `Seeding`, `Starting`, `Ready`, `Degraded` or `Failed`. Conditions: `Ready` (the city
 answers on the supervisor's route), `SupervisorRunning` (the agent says `gc supervisor run` is alive),
 `StoreReachable` (the operator opened a TCP connection to the Dolt Service; **it never restarts anything**).
-`status.gcVersion` is what `gc` reports, `status.lastError` is the last message the agent composed itself (for a city that does not open, a bounded excerpt of the reason `gc` gives, which also ends the message of `Ready`), and
+`status.gcVersion` is what `gc` reports, `status.lastError` is the last message the agent composed itself (for a city that does not open, or a `gc register` that fails, a bounded excerpt of the reason `gc` gives; the first also ends the message of `Ready`), and
 `status.supervisorRestarts` counts the restarts of `gc` by the agent (a start that fails only because another `gc supervisor run` held the place is not one). Command output (a failed `git clone`, for
 example) goes to the container's log, never to the status: `kubectl logs example-city-0 -c gc`.
 
@@ -105,7 +113,7 @@ These are left out of stage 1 on purpose; they depend on changes in `gc` or on s
 - An admission webhook, a Helm chart, backups.
 - `source.configMap`, `suspend`, `deletionPolicy`, finalizers. **Deleting a `City` keeps its volume** (the
   retention of a StatefulSet's claims): delete it by hand if you want it gone.
-- A NetworkPolicy on the city Pod, ssh git sources, pinning the seed to a commit (only a branch or a tag).
+- ssh git sources, pinning the seed to a commit (only a branch or a tag).
 
 ## Known limits
 

@@ -29,3 +29,28 @@ func TestCityErrorText(t *testing.T) {
 		}
 	}
 }
+
+func TestLastLineText(t *testing.T) {
+	long := strings.Repeat("é", maxCityErrorRunes+50)
+	cases := []struct{ name, in, want string }{
+		{"empty", "", ""},
+		{"blank lines", "\n \n\t\n", ""},
+		{"only decoration", "----\n====\n", ""},
+		{"one line", "boom", "boom"},
+		{"the last line wins", "first\nsecond: why\n", "second: why"},
+		{"trailing blank and rule lines", "reason here\n\n-----\n\n", "reason here"},
+		{"a line with only a number is useful", "x\n42\n", "42"},
+		{"colours", "\x1b[1;31mfatal:\x1b[0m nope\n", "fatal: nope"},
+		{"control characters", "a\x00b\x07c\n", "abc"},
+		{"credentials", "see https://u:tok@host.example/x\n", "see https://***@host.example/x"},
+		{"windows line ends", "one\r\ntwo\r\n", "two"},
+	}
+	for _, c := range cases {
+		if got := lastLineText(c.in); got != c.want {
+			t.Errorf("%s: lastLineText(%q) = %q, want %q", c.name, c.in, got, c.want)
+		}
+	}
+	if got := lastLineText("head\n" + long); len([]rune(got)) != maxCityErrorRunes || !strings.HasSuffix(got, "…") {
+		t.Errorf("a long line is not bounded: %d runes", len([]rune(got)))
+	}
+}
