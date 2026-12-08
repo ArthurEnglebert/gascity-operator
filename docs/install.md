@@ -60,11 +60,16 @@ user`. The operator's default Pod security context (`supervisor.podSecurityConte
 and `fs_group` in the city's `city.toml`.
 
 **Your own city image.** The agent is copied into the Pod; the image only needs the programs above, and a
-`/etc/passwd` entry for the user the Pod runs as (10001 by default) **whose home directory is `/gc/home`**. `gc`
-refuses to start its own supervisor, and `gc register` exits in error, when `HOME` differs from the home directory
-of that entry. The agent tolerates the second (the city is registered all the same, and the agent decides by what
-the supervisor lists), and starts the supervisor itself, which avoids the first; the reference image avoids both.
-If your image cannot have that entry, see `USE_GC_HOME` in section 8.
+`/etc/passwd` entry for the user the Pod runs as (10001 by default) **whose home directory exists in the image and
+is writable by that user** (the reference image uses `/home/gascity`). Session Pods do not have the supervisor's
+volume, and `gc` leaves `HOME` to the image there: it writes its launch script under `$HOME`, and prepares a Claude
+configuration under `/home/gcagent` whatever the user (the reference image links it to the home). A home that only
+exists on the supervisor's volume, such as `/gc/home`, makes every session Pod fail at start (seen on the first run
+with a shared volume). In the supervisor Pod the operator sets `HOME=/gc/home`, which then differs from the passwd
+home: `gc register` exits in error for that, the agent tolerates it (the city is registered all the same, and the
+agent decides by what the supervisor lists), and the agent starts the supervisor itself. A city opened this way on
+the test cluster with no error in its status. If your image cannot have such an entry, see `USE_GC_HOME` in
+section 8.
 
 ## 3. Install the operator
 

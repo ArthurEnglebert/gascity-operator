@@ -90,8 +90,13 @@ RUN set -eu; \
 # (on the city volume). gc refuses to start its own supervisor when HOME differs
 # from the home directory of the passwd entry; with this entry the check never
 # fires. An image of your own needs the same: see docs/install.md.
+# The home of the image's user must exist in the image: the supervisor Pod gets
+# HOME=/gc/home from the operator (its volume), but session Pods do not have that
+# volume and gc leaves HOME to the image there. gc writes its launch script under
+# $HOME, and prepares a Claude configuration under /home/gcagent whatever the user.
 RUN groupadd --gid 10001 gascity \
- && useradd --uid 10001 --gid 10001 --home-dir /gc/home --no-create-home --shell /bin/bash gascity
+ && useradd --uid 10001 --gid 10001 --home-dir /home/gascity --create-home --shell /bin/bash gascity \
+ && ln -s /home/gascity /home/gcagent
 # The user is numeric, on purpose: with runAsNonRoot (the operator's default
 # Pod security context) the kubelet cannot tell that a named user is not root,
 # and refuses the container ("image has non-numeric user"). Keep the number
