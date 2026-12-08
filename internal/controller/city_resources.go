@@ -270,17 +270,28 @@ func agentArgs(c *gascityv1alpha1.City, dolt DoltTarget, grace int64) []string {
 	return args
 }
 
+// supervisorPodSecurity is the supervisor Pod's security context. When it sets
+// an fsGroup, it also sets fsGroupChangePolicy: OnRootMismatch unless the
+// context says otherwise: the city volume is the city's own, and a driver that
+// applies the group to the files (fsGroupPolicy: File) would otherwise have
+// the kubelet walk the whole volume, and add the group's write bit to every
+// file, each time a Pod mounts it.
 func supervisorPodSecurity(c *gascityv1alpha1.City) *corev1.PodSecurityContext {
-	if c.Spec.Supervisor.PodSecurityContext != nil {
-		return c.Spec.Supervisor.PodSecurityContext
+	if sc := c.Spec.Supervisor.PodSecurityContext; sc != nil {
+		sc = sc.DeepCopy()
+		if sc.FSGroup != nil && sc.FSGroupChangePolicy == nil {
+			sc.FSGroupChangePolicy = ptr.To(corev1.FSGroupChangeOnRootMismatch)
+		}
+		return sc
 	}
 	id := gascityv1alpha1.DefaultPodUserID
 	return &corev1.PodSecurityContext{
-		RunAsNonRoot:   ptr.To(true),
-		RunAsUser:      ptr.To(id),
-		RunAsGroup:     ptr.To(id),
-		FSGroup:        ptr.To(id),
-		SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		RunAsNonRoot:        ptr.To(true),
+		RunAsUser:           ptr.To(id),
+		RunAsGroup:          ptr.To(id),
+		FSGroup:             ptr.To(id),
+		FSGroupChangePolicy: ptr.To(corev1.FSGroupChangeOnRootMismatch),
+		SeccompProfile:      &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 	}
 }
 

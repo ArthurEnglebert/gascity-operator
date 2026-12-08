@@ -28,6 +28,8 @@ const (
 	envRunAsUser      = "GC_K8S_RUN_AS_USER"
 	envRunAsGroup     = "GC_K8S_RUN_AS_GROUP"
 	envFSGroup        = "GC_K8S_FS_GROUP"
+	// envFSGroupChangePolicy is not in any upstream gc yet; see docs/install.md.
+	envFSGroupChangePolicy = "GC_K8S_FS_GROUP_CHANGE_POLICY"
 )
 
 // citiesDir is the directory of the city volume that holds the city
@@ -86,7 +88,10 @@ func sessionVolumeMounts(c *gascityv1alpha1.City) []gcVolumeMount {
 
 // sessionIdentityEnv gives the sessions' Pods the user, group and fsGroup of
 // the supervisor's Pod, as far as its security context sets them: a volume
-// that both mount is then writable on both sides.
+// that both mount is then writable on both sides. With an fsGroup it also
+// gives the fsGroup change policy of the supervisor's Pod (OnRootMismatch
+// unless its context says otherwise), so that the kubelet does not walk the
+// city volume again for every session.
 func sessionIdentityEnv(c *gascityv1alpha1.City) []corev1.EnvVar {
 	sc := supervisorPodSecurity(c)
 	var env []corev1.EnvVar
@@ -101,6 +106,9 @@ func sessionIdentityEnv(c *gascityv1alpha1.City) []corev1.EnvVar {
 		if v.val != nil {
 			env = append(env, corev1.EnvVar{Name: v.name, Value: strconv.FormatInt(*v.val, 10)})
 		}
+	}
+	if sc.FSGroup != nil && sc.FSGroupChangePolicy != nil {
+		env = append(env, corev1.EnvVar{Name: envFSGroupChangePolicy, Value: string(*sc.FSGroupChangePolicy)})
 	}
 	return env
 }
