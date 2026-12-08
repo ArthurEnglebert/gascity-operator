@@ -6,7 +6,8 @@
 # below are the ones seen there); the script as a whole has never been run, and
 # neither has the optional "agent in a Pod" step, nor what it now checks (the
 # city volume shared with the session Pod, the City that owns the session Pods,
-# the NetworkPolicies and the events). The last two need a gc that knows
+# the NetworkPolicies and the events), nor the optional API_PEER step. The
+# volume and the owner need a gc that knows
 # GC_K8S_VOLUME_MOUNTS and GC_K8S_OWNER_REFERENCE (docs/install.md says which gc
 # does). Every step says what you should
 # see; a step that does not show it stops the script and prints what to look at.
@@ -46,6 +47,14 @@
 #   ACCESS_MODE       optional, ReadWriteOnce (the default) or ReadWriteMany. Use ReadWriteMany with a
 #                     shared storage class (STORAGE_CLASS) to let the supervisor and the session Pods
 #                     run on different nodes; with ReadWriteOnce they all run on the volume's node.
+#   API_PEER=1        optional. Sets spec.supervisor.api on the City, with one peer (the label
+#                     app=e2e-peer), and adds step 5c: a Pod with that label reads the
+#                     supervisor's API at /v0/cities and cannot write, and a Pod without it
+#                     reaches the agent's port but not the API's. The last part needs a cluster
+#                     that enforces NetworkPolicies. Unset: the City has no API and the step is
+#                     skipped.
+#   API_PEER_IMAGE    optional. An image with curl for those two Pods (default
+#                     curlimages/curl:8.11.1); it must be pullable from the cluster.
 #   NS                namespace of the test (default: gascity-e2e).
 #   USE_GC_HOME=1     known fallback if the first run fails on HOME: remove HOME from the
 #                     city's StatefulSet and set GC_HOME=/gc/home/.gc instead. This edits
@@ -85,6 +94,8 @@ PATH_IN_REPO="${PATH_IN_REPO:-}"
 TIMEOUT="${TIMEOUT:-10m}"
 IMAGE_PULL_SECRET="${IMAGE_PULL_SECRET:-}"
 AGENT_POD="${AGENT_POD:-}"
+API_PEER="${API_PEER:-}"
+API_PEER_IMAGE="${API_PEER_IMAGE:-curlimages/curl:8.11.1}"
 STORAGE_CLASS="${STORAGE_CLASS:-}"
 ACCESS_MODE="${ACCESS_MODE:-}"
 case "$ACCESS_MODE" in
@@ -260,6 +271,8 @@ if [ -n "$STORAGE_CLASS" ] || [ -n "$ACCESS_MODE" ]; then
 fi
 [ -n "$IMAGE_PULL_SECRET" ] && CITY_LINES+=("    imagePullSecrets: [{name: ${IMAGE_PULL_SECRET}}]")
 [ -n "${MODEL_SECRET:-}" ] && CITY_LINES+=("    envFrom:" "      - secretRef: {name: ${MODEL_SECRET}}")
+# The supervisor's API, read-only, for the Pods labelled app=e2e-peer (step 5c).
+[ -n "$API_PEER" ] && CITY_LINES+=("    api:" "      peers:" "      - podSelector: {matchLabels: {app: e2e-peer}}")
 # sessions.k8s.imagePullSecrets is left empty on purpose: it defaults to the supervisor's.
 [ -n "$AGENT_POD" ] && CITY_LINES+=("  sessions:" "    provider: Hybrid" "    remoteMatch: ${AGENT_POD}")
 CITY_YAML="$(printf '%s\n' "${CITY_LINES[@]}")"
@@ -402,6 +415,73 @@ if [ -n "$AGENT_POD" ]; then
 else
   say ""
   say "== 5b. an agent in a Pod: skipped (set AGENT_POD to an agent template of the city to run it)"
+fi
+
+# ---------------------------------------------------------------------------
+if [ -n "$API_PEER" ]; then
+  step "5c. the supervisor's API, for a peer" "the ConfigMap $CITY-supervisor and the Service $CITY-api; supervisor.toml read-only in the Pod; a Pod labelled app=e2e-peer reads /v0/cities (200, the city in the answer) by the Service's names, is refused (421) by an IP and cannot write; a Pod without the label reaches the agent's port (200) but times out on the API's"
+  API_URL="http://$CITY-api:8372"
+  run kubectl -n "$NS" get configmap "$CITY-supervisor" -o 'jsonpath={.data.supervisor\.toml}'
+  run kubectl -n "$NS" get service "$CITY-api"
+  runsh "kubectl -n '$NS' get networkpolicy '$CITY-supervisor' -o jsonpath='{range .spec.ingress[*]}{.ports[*].port}{\" <- \"}{.from[*]}{\"\\n\"}{end}'"
+  runsh "kubectl -n '$NS' logs '$CITY-0' -c gc | grep -i 'mutation endpoints disabled' || true"
+  if [ "$DRY" = 0 ]; then
+    k get configmap "$CITY-supervisor" >/dev/null 2>&1 || fail "no ConfigMap $CITY-supervisor" "kubectl -n $NS get configmap"
+    k get service "$CITY-api" >/dev/null 2>&1 || fail "no Service $CITY-api" "kubectl -n $NS get service"
+    # What gc reads: the file, on its path, read-only.
+    k exec "$CITY-0" -c gc -- grep -q 'bind = "0.0.0.0"' /gc/home/.gc/supervisor.toml \
+      || fail "/gc/home/.gc/supervisor.toml in the Pod does not hold the bind the operator wrote" \
+        "kubectl -n $NS exec $CITY-0 -c gc -- cat /gc/home/.gc/supervisor.toml" "kubectl -n $NS get statefulset $CITY -o yaml (volumes, volumeMounts)"
+    if k exec "$CITY-0" -c gc -- sh -c ': >> /gc/home/.gc/supervisor.toml' >/dev/null 2>&1; then
+      fail "supervisor.toml is writable in the Pod: it must be mounted read-only" "kubectl -n $NS get statefulset $CITY -o yaml"
+    fi
+    # The agent's own probes are loopback calls, unchanged by the bind.
+    [ "$(city_condition SupervisorRunning)" = True ] || fail "SupervisorRunning is not True with the API open" "kubectl -n $NS logs $CITY-0 -c gc"
+  fi
+
+  # Two Pods that only sleep, so that each check is a kubectl exec of curl: one with the peer's label, one without.
+  run kubectl -n "$NS" run e2e-peer --image="$API_PEER_IMAGE" --restart=Never --labels=app=e2e-peer --command -- sleep 3600
+  run kubectl -n "$NS" run e2e-other --image="$API_PEER_IMAGE" --restart=Never --command -- sleep 3600
+  run kubectl -n "$NS" wait --for=condition=Ready pod/e2e-peer pod/e2e-other --timeout=3m
+  # api_code POD URL [CURL OPTIONS]: the HTTP status, or 000 when nothing answered within 10 s.
+  api_code() {
+    local pod="$1" url="$2"
+    shift 2
+    k exec "$pod" -- curl -sS -m 10 -o /dev/null -w '%{http_code}' "$@" "$url" 2>/dev/null || true
+  }
+  if [ "$DRY" = 0 ]; then
+    CLUSTER_IP="$(k get service "$CITY-api" -o 'jsonpath={.spec.clusterIP}')"
+    say "+ the peer reads $API_URL/v0/cities, by the Service's short name and by its .svc name"
+    [ "$(api_code e2e-peer "$API_URL/v0/cities")" = 200 ] \
+      || fail "the Pod labelled app=e2e-peer cannot read $API_URL/v0/cities" \
+        "kubectl -n $NS exec e2e-peer -- curl -sS -m 10 -i $API_URL/v0/cities" \
+        "kubectl -n $NS get networkpolicy $CITY-supervisor -o yaml (a rule on port 8372 from the peer's label)" \
+        "kubectl -n $NS get endpoints $CITY-api"
+    k exec e2e-peer -- curl -sS -m 10 "$API_URL/v0/cities" | grep -q "$CITY" \
+      || fail "the answer of /v0/cities does not list the city $CITY" "kubectl -n $NS exec e2e-peer -- curl -sS -m 10 $API_URL/v0/cities"
+    [ "$(api_code e2e-peer "http://$CITY-api.$NS.svc:8372/health")" = 200 ] \
+      || fail "the peer cannot read the API by $CITY-api.$NS.svc" "kubectl -n $NS get configmap $CITY-supervisor -o yaml (allowed_hosts)"
+    say "+ the peer, by the Service's IP (a Host that is not listed), is refused with 421"
+    [ "$(api_code e2e-peer "http://$CLUSTER_IP:8372/health")" = 421 ] \
+      || fail "a request by the Service's IP did not give 421 (allowed_hosts is not enforced, or the API is not the one the operator configured)" \
+        "kubectl -n $NS exec e2e-peer -- curl -sS -i http://$CLUSTER_IP:8372/health"
+    say "+ the peer cannot write: the API is read-only (no allowMutations)"
+    case "$(api_code e2e-peer "$API_URL/v0/city" -X POST -H 'X-GC-Request: 1' -H 'Content-Type: application/json' -d '{}')" in
+      2??) fail "a POST on /v0/city was accepted by a read-only API" "kubectl -n $NS get configmap $CITY-supervisor -o yaml (no allow_mutations)" ;;
+    esac
+
+    say "+ the Pod without the label reaches the agent's port (a witness that it works), and times out on the API's"
+    [ "$(api_code e2e-other "http://$CITY:8080/healthz")" = 200 ] \
+      || fail "the Pod without the label cannot reach the agent's port: it is not a fair witness of the policy" \
+        "kubectl -n $NS exec e2e-other -- curl -sS -m 10 -i http://$CITY:8080/healthz" "kubectl -n $NS get networkpolicy -o yaml"
+    [ "$(api_code e2e-other "$API_URL/v0/cities")" = 000 ] \
+      || fail "a Pod that is not a peer reached the API: the cluster does not enforce NetworkPolicies, or another policy admits it" \
+        "kubectl -n $NS get networkpolicy -o yaml" "the CNI of the cluster (k3s enforces them unless it was started with --disable-network-policy)"
+  fi
+  run kubectl -n "$NS" delete pod e2e-peer e2e-other --wait=false
+else
+  say ""
+  say "== 5c. the supervisor's API, for a peer: skipped (set API_PEER=1 to run it)"
 fi
 
 # ---------------------------------------------------------------------------
