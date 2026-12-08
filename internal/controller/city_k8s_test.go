@@ -218,8 +218,8 @@ func TestCityMountPath(t *testing.T) {
 			t.Fatalf("a sub-path mount without cityMountPath: %+v", m)
 		}
 	}
-	if got := sts.Spec.Template.Spec.InitContainers[0].Command; !reflect.DeepEqual(got, []string{"/city-agent", "install", "/opt/gascity/city-agent"}) {
-		t.Fatalf("the init container changed without cityMountPath: %v", got)
+	if got := sts.Spec.Template.Spec.InitContainers[0].Command; !reflect.DeepEqual(got, []string{"/city-agent", "install", "--mkdir=/gc/home/.gc", "/opt/gascity/city-agent"}) {
+		t.Fatalf("the init container makes more than gc's directory without cityMountPath: %v", got)
 	}
 
 	c.Spec.Supervisor.CityMountPath = "/workspace"
@@ -238,7 +238,7 @@ func TestCityMountPath(t *testing.T) {
 	}
 	// The sub-directory is made by the init container, as the Pod's user.
 	init := sts.Spec.Template.Spec.InitContainers[0]
-	if !reflect.DeepEqual(init.Command, []string{"/city-agent", "install", "--mkdir=/gc/cities/example-city", "/opt/gascity/city-agent"}) {
+	if !reflect.DeepEqual(init.Command, []string{"/city-agent", "install", "--mkdir=/gc/home/.gc", "--mkdir=/gc/cities/example-city", "/opt/gascity/city-agent"}) {
 		t.Fatalf("init command = %v", init.Command)
 	}
 	hasData := false
@@ -251,6 +251,87 @@ func TestCityMountPath(t *testing.T) {
 	// The same sub-directory as the sessions' Pods get.
 	if !strings.Contains(stsEnv(c)["GC_K8S_VOLUME_MOUNTS"].Value, `"sub_path":"cities/example-city"`) {
 		t.Fatal("the sessions and the supervisor do not see the same directory")
+	}
+}
+
+// --- the pack cache is not on the city volume ----------------------------------
+
+func TestPackCacheIsLocal(t *testing.T) {
+	for _, withMount := range []bool{false, true} {
+		c := podsCity()
+		if withMount {
+			c.Spec.Supervisor.CityMountPath = "/workspace"
+		}
+		sts := CityStatefulSet(c, DoltTarget{}, "img")
+		pod := sts.Spec.Template.Spec
+
+		// An emptyDir, on the node's disk, and not a claim of the volume.
+		var vol *corev1.Volume
+		for i := range pod.Volumes {
+			if pod.Volumes[i].Name == "pack-cache" {
+				vol = &pod.Volumes[i]
+			}
+		}
+		if vol == nil || vol.EmptyDir == nil || vol.PersistentVolumeClaim != nil {
+			t.Fatalf("cityMountPath=%v: pack-cache is not an emptyDir: %+v", withMount, vol)
+		}
+		if vol.EmptyDir.Medium != "" {
+			t.Fatalf("pack-cache must be on the node's disk, not in memory: %+v", vol.EmptyDir)
+		}
+
+		// Mounted over gc's cache directory in the supervisor's container only.
+		var onCache []corev1.VolumeMount
+		for _, m := range containerOf(sts).VolumeMounts {
+			if m.MountPath == "/gc/home/.gc/cache" {
+				onCache = append(onCache, m)
+			}
+		}
+		if len(onCache) != 1 || onCache[0].Name != "pack-cache" || onCache[0].SubPath != "" || onCache[0].ReadOnly {
+			t.Fatalf("cityMountPath=%v: mounts on the cache directory = %+v", withMount, onCache)
+		}
+		if CacheDir != HomeDir+"/.gc/cache" {
+			t.Fatalf("CacheDir = %s, want <HOME>/.gc/cache", CacheDir)
+		}
+		for _, m := range pod.InitContainers[0].VolumeMounts {
+			if m.Name == "pack-cache" {
+				t.Fatalf("the init container must not mount the cache: %+v", m)
+			}
+		}
+
+		// The data volume is mounted before the cache, which lies under it.
+		order := map[string]int{}
+		for i, m := range containerOf(sts).VolumeMounts {
+			order[m.Name+"@"+m.MountPath] = i
+		}
+		if order["data@/gc"] >= order["pack-cache@/gc/home/.gc/cache"] {
+			t.Fatalf("the cache is listed before the volume it lies in: %v", order)
+		}
+
+		// gc's directory exists, as the Pod's user, before the cache is mounted
+		// under it (the kubelet would make it as root): the init container makes
+		// it, on the volume, in every case.
+		init := pod.InitContainers[0]
+		if len(init.Command) < 3 || init.Command[2] != "--mkdir=/gc/home/.gc" {
+			t.Fatalf("cityMountPath=%v: the init container does not make gc's directory first: %v", withMount, init.Command)
+		}
+		hasData := false
+		for _, m := range init.VolumeMounts {
+			hasData = hasData || (m.Name == "data" && m.MountPath == "/gc" && m.SubPath == "" && !m.ReadOnly)
+		}
+		if !hasData {
+			t.Fatalf("the init container does not mount the city volume: %+v", init.VolumeMounts)
+		}
+
+		// Nothing else of the pod was dropped.
+		for _, want := range []string{"run", "agent"} {
+			found := false
+			for _, v := range pod.Volumes {
+				found = found || v.Name == want
+			}
+			if !found {
+				t.Fatalf("volume %q is gone", want)
+			}
+		}
 	}
 }
 
