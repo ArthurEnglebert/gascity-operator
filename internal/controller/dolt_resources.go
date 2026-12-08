@@ -80,11 +80,12 @@ func DoltStatefulSet(dc *gascityv1alpha1.DoltCluster) *appsv1.StatefulSet {
 		ObjectMeta: metav1.ObjectMeta{Labels: DoltLabels(dc.Name)},
 		Spec: corev1.PodSpec{
 			SecurityContext: &corev1.PodSecurityContext{
-				RunAsNonRoot:   ptr.To(true),
-				RunAsUser:      ptr.To(int64(10001)),
-				RunAsGroup:     ptr.To(int64(10001)),
-				FSGroup:        ptr.To(int64(10001)),
-				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+				RunAsNonRoot:        ptr.To(true),
+				RunAsUser:           ptr.To(int64(10001)),
+				RunAsGroup:          ptr.To(int64(10001)),
+				FSGroup:             ptr.To(int64(10001)),
+				FSGroupChangePolicy: ptr.To(corev1.FSGroupChangeOnRootMismatch),
+				SeccompProfile:      &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},
 			InitContainers: []corev1.Container{{
 				Name:            "init-user",
