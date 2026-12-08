@@ -9,13 +9,14 @@ and you get a city that is open, that comes back by itself, and whose secrets ar
 what it leaves for later. Nothing here is stable: the API group `gascity.com` and the version `v1alpha1` are
 placeholders chosen for a proposal to the maintainers of Gas City.
 
-**Run end to end on one cluster.** `hack/e2e.sh` ran to the end on a k3s 1.36 cluster (two nodes, node-local
-volumes, a private registry, a private git repository), with both images built from this repository: the
-operator, and the reference city image with `gc` built from `main` and the Copilot CLI installed. The unit
-tests, the `envtest` suites (a real `kube-apiserver` and `etcd`) and the tests of the city agent against a fake
-`gc` pass. That is one cluster, one storage class, amd64 only, and a harness without a token: its session Pod
-starts and stops at the first screen. A session that talks to its model was seen in an earlier trial, with
-another harness. Treat your first run as a test too.
+**Run end to end on one cluster.** `hack/e2e.sh` ran to the end on a k3s 1.36 cluster (two nodes, a private
+registry, a private git repository), with the operator image built from this repository and a city image that
+carries `gc` built from the fork's `ville/main` and the Copilot CLI. The last run had the city's volume on a shared
+class (`ReadWriteMany`, NFS): a session Pod wrote a file on `/workspace` and the supervisor read it; the Pod was
+owned by the `City`, and deleting the `City` removed it. The unit tests, the `envtest` suites (a real
+`kube-apiserver` and `etcd`) and the tests of the city agent against a fake `gc` pass. That is one cluster, amd64
+only, and a harness without a token: its session starts and stops at the first screen. A session that talks to its
+model was seen in an earlier trial, with another harness. Treat your first run as a test too.
 
 ## Two objects
 
@@ -47,8 +48,8 @@ The operator describes and Kubernetes does: it starts the supervisor only, and t
 variables what the sessions' Pods need (the city's volume on `/workspace`, the user of the supervisor, the `City`
 as their owner, so that deleting it removes them). It also makes the city's NetworkPolicies (two, on by default),
 writes events on the `City`, and lets you choose the volume's access mode. The sessions' volume and owner need a
-`gc` that knows `GC_K8S_VOLUME_MOUNTS` (in the `ville/main` branch of the fork) and `GC_K8S_OWNER_REFERENCE` (in no
-branch yet): see
+`gc` that knows `GC_K8S_VOLUME_MOUNTS` and `GC_K8S_OWNER_REFERENCE`: neither is upstream yet, both are in the
+`ville/main` branch of the fork. See
 [docs/install.md](docs/install.md).
 
 ## Quick start

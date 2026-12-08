@@ -420,12 +420,11 @@ Read from the code of `gc` v1.5.1 and `main` (`a34ec5761`). The run of `hack/e2e
 | `[daemon] session_reconciler = "v2"` | n/a | refuses `k8s` and `hybrid`: leave it unset |
 | `GC_K8S_RUN_AS_USER`, `GC_K8S_RUN_AS_GROUP`, `GC_K8S_FS_GROUP`: the user of the sessions' Pods (passed with the city volume) | **absent** | present |
 | `GC_K8S_VOLUME_MOUNTS`: JSON `[{"claim", "mount_path", "sub_path", "read_only"}]`; a volume on exactly `/workspace` holds the city | **absent** | **absent** (not upstream yet); **present in the `ville/main` branch of the fork** of section 2 |
-| `GC_K8S_OWNER_REFERENCE`: JSON `{"apiVersion", "kind", "name", "uid"}`, put in `metadata.ownerReferences` of each session Pod | **absent** | **absent**; **not in the fork either**: it waits for a change of `gc` that is not merged |
+| `GC_K8S_OWNER_REFERENCE`: JSON `{"apiVersion", "kind", "name", "uid"}`, put in `metadata.ownerReferences` of each session Pod | **absent** | **absent** (not upstream yet); **present in the `ville/main` branch of the fork** of section 2 |
 
-**The last two variables are not in `gc` v1.5.1 nor in upstream `main`.** `GC_K8S_VOLUME_MOUNTS` is in the
-`ville/main` branch of the fork of section 2 (the copy of that branch on the public host may lag behind: look for
-`internal/config/k8s_volume_mounts.go`); `GC_K8S_OWNER_REFERENCE` is in no branch you can build yet, only in a change
-that is not merged. A `gc` that does not know a variable ignores it, so with such a `gc` the sessions' Pods are made as
+**The last two variables are not in `gc` v1.5.1 nor in upstream `main`.** Both are in the `ville/main` branch of the
+fork of section 2 (look for `internal/config/k8s_volume_mounts.go` and for `GC_K8S_OWNER_REFERENCE` in
+`internal/runtime/k8s/provider.go`). A `gc` that does not know a variable ignores it, so with such a `gc` the sessions' Pods are made as
 before (a copy of the city in an `emptyDir`, no owner, the user of the image). The operator, the NetworkPolicies, the
 access mode and `cityMountPath` work all the same; what needs the variables is the shared city volume
 (`mountCityVolume`, `volumeMounts`) and the removal of the sessions' Pods with the `City`. `hack/e2e.sh` with
