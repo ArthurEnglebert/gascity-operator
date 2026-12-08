@@ -278,7 +278,7 @@ until_true "the Pod exists" 300 k get pod "$CITY-0"
 run kubectl -n "$NS" wait --for=condition=Ready "city/$CITY" --timeout="$TIMEOUT"
 
 # ---------------------------------------------------------------------------
-step "4. read the status" "phase Ready, conditions Ready, SupervisorRunning and StoreReachable all True, a gcVersion; two NetworkPolicies ($CITY-supervisor and $CITY-sessions), owned by the City; the volume claim with the access mode asked for; gc's pack cache on an emptyDir, not on the city volume"
+step "4. read the status" "phase Ready, conditions Ready, SupervisorRunning and StoreReachable all True, a gcVersion; two NetworkPolicies ($CITY-supervisor and $CITY-sessions), owned by the City; the volume claim with the access mode asked for; gc's pack cache on an emptyDir, not on the city volume; the supervisor Pod with fsGroupChangePolicy OnRootMismatch"
 run kubectl -n "$NS" get city "$CITY"
 run kubectl -n "$NS" get networkpolicy "$CITY-supervisor" "$CITY-sessions"
 run kubectl -n "$NS" get pvc "data-$CITY-0" -o 'jsonpath={.spec.accessModes}{"\n"}'
@@ -319,6 +319,17 @@ if [ "$DRY" = 0 ]; then
   [ "$(k exec "$CITY-0" -c gc -- sh -c 'echo "$(stat -c %u /gc/home/.gc) $(id -u)"' | tr -d '\r' | awk '{ print ($1 == $2) }')" = 1 ] \
     || fail "/gc/home/.gc does not belong to the user the Pod runs as: gc cannot write its registry there" \
       "kubectl -n $NS exec $CITY-0 -c gc -- ls -ld /gc/home/.gc" "the init container (--mkdir=/gc/home/.gc)"
+fi
+
+# The supervisor's Pod must not make the kubelet walk the whole city volume each time it mounts it
+# (docs/install.md, "The city volume: access mode"): with a driver that applies the group to the files, that is
+# slow, and it changes the modes of the files.
+say "+ the supervisor's Pod has fsGroupChangePolicy OnRootMismatch"
+if [ "$DRY" = 0 ]; then
+  [ "$(k get pod "$CITY-0" -o 'jsonpath={.spec.securityContext.fsGroupChangePolicy}')" = OnRootMismatch ] \
+    || fail "the supervisor's Pod does not have fsGroupChangePolicy: OnRootMismatch" \
+      "kubectl -n $NS get pod $CITY-0 -o jsonpath='{.spec.securityContext}'" \
+      "supervisor.podSecurityContext of the City (a policy set there is kept)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -375,6 +386,18 @@ if [ -n "$AGENT_POD" ]; then
       || fail "a file written by the session on /workspace is not read from the supervisor" \
         "kubectl -n $NS get pod $AGENT_POD_NAME -o yaml (volumes, volumeMounts)" "the gc of the city image: it must know GC_K8S_VOLUME_MOUNTS"
     k exec "$CITY-0" -c gc -- rm -f "/gc/cities/$CITY/$PROBE_FILE"
+  fi
+
+  # The same policy in the session Pod, when the gc of the image knows GC_K8S_FS_GROUP_CHANGE_POLICY (not
+  # upstream yet: docs/install.md). Without it the kubelet walks the volume for every session: a warning, not a
+  # failure.
+  say "+ the session Pod has fsGroupChangePolicy OnRootMismatch (a warning if the gc of the image does not know GC_K8S_FS_GROUP_CHANGE_POLICY)"
+  if [ "$DRY" = 0 ]; then
+    if [ "$(k get pod "$AGENT_POD_NAME" -o 'jsonpath={.spec.securityContext.fsGroupChangePolicy}')" = OnRootMismatch ]; then
+      say "   ok: $AGENT_POD_NAME carries fsGroupChangePolicy OnRootMismatch"
+    else
+      say "WARNING: the session Pod $AGENT_POD_NAME has no fsGroupChangePolicy OnRootMismatch: the gc of the image does not know GC_K8S_FS_GROUP_CHANGE_POLICY (docs/install.md), and the kubelet walks the city volume for each session"
+    fi
   fi
 else
   say ""
