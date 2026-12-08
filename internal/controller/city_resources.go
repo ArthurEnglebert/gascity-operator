@@ -420,6 +420,10 @@ func CityStatefulSet(c *gascityv1alpha1.City, dolt DoltTarget, agentImage string
 		},
 	}
 
+	// The API's port, key, supervisor.toml: nothing when spec.supervisor.api is
+	// absent, so that the template of such a city is the one it always was.
+	apiPodParts(c, &template.Spec.Containers[0], &template)
+
 	return &appsv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{Name: CityName(c.Name), Namespace: c.Namespace, Labels: CityLabels(c.Name)},
 		Spec: appsv1.StatefulSetSpec{

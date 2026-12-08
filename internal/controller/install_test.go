@@ -25,6 +25,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 
+	gascityv1alpha1 "github.com/gastownhall/gascity-operator/api/v1alpha1"
 	"github.com/gastownhall/gascity-operator/internal/agentstate"
 	"github.com/gastownhall/gascity-operator/internal/render"
 )
@@ -295,6 +296,35 @@ func TestReconcilesUnderShippedRBAC(t *testing.T) {
 		if err := k8s.Get(ctx, key(ns, name), &networkingv1.NetworkPolicy{}); err != nil {
 			t.Fatalf("the NetworkPolicy %s was not created under the shipped role: %v", name, err)
 		}
+	}
+
+	// The supervisor's API: its ConfigMap and its Service are made, and taken
+	// back, under the shipped role. The role holds no list and no watch on
+	// ConfigMaps: the operator reads them by name (cmd/manager), and does not
+	// keep a copy of the cluster's.
+	if err := op.List(ctx, &corev1.ConfigMapList{}, client.InNamespace(ns)); !apierrors.IsForbidden(err) {
+		t.Fatalf("listing ConfigMaps did not give 403 (%v): the operator role grants more than it needs", err)
+	}
+	withAPI := getCity(t, ns, "example-city")
+	withAPI.Spec.Supervisor.API = &gascityv1alpha1.SupervisorAPISpec{Peers: []gascityv1alpha1.SupervisorAPIPeer{apiPeer("dashboard")}}
+	if err := k8s.Update(ctx, withAPI); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t, ns, "example-city")
+	if _, err := getCM(ns, "example-city-supervisor"); err != nil {
+		t.Fatalf("the ConfigMap of supervisor.toml was not created under the shipped role: %v", err)
+	}
+	if err := k8s.Get(ctx, key(ns, "example-city-api"), &corev1.Service{}); err != nil {
+		t.Fatalf("the API's Service was not created under the shipped role: %v", err)
+	}
+	withAPI = getCity(t, ns, "example-city")
+	withAPI.Spec.Supervisor.API = nil
+	if err := k8s.Update(ctx, withAPI); err != nil {
+		t.Fatal(err)
+	}
+	e.reconcile(t, ns, "example-city")
+	if _, err := getCM(ns, "example-city-supervisor"); !apierrors.IsNotFound(err) {
+		t.Fatalf("the ConfigMap was not removed under the shipped role: %v", err)
 	}
 
 	// And so are the events: the recorder writes them with the operator's own

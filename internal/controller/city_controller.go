@@ -57,6 +57,10 @@ type CityReconciler struct {
 // +kubebuilder:rbac:groups=gascity.com,resources=doltclusters,verbs=get;list;watch
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services;serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+// ConfigMaps are read and written by name, never listed or watched: the manager
+// reads them straight from the API server (cmd/manager), so the operator does
+// not hold a copy of every ConfigMap of the cluster.
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=gascity-supervisor
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
@@ -248,7 +252,60 @@ func (r *CityReconciler) applyObjects(ctx context.Context, city *gascityv1alpha1
 		return err
 	}
 
+	// supervisor.toml and the API's Service, before the StatefulSet whose Pod
+	// mounts the file.
+	if err := r.applySupervisorAPI(ctx, city); err != nil {
+		return err
+	}
+
 	return applyStatefulSet(ctx, r.Client, r.Scheme, city, CityStatefulSet(city, target, r.AgentImage))
+}
+
+// applySupervisorAPI makes the ConfigMap that holds supervisor.toml and the
+// Service of the API match spec.supervisor.api, and removes the ones this City
+// made when the field is gone (an object of the same name that this City does
+// not control is left alone). The Pod is replaced by the change of the hash the
+// StatefulSet's template carries, not by anything here.
+func (r *CityReconciler) applySupervisorAPI(ctx context.Context, city *gascityv1alpha1.City) error {
+	if apiSpec(city) == nil {
+		for _, obj := range []client.Object{
+			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SupervisorConfigMapName(city.Name), Namespace: city.Namespace}},
+			&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: SupervisorAPIServiceName(city.Name), Namespace: city.Namespace}},
+		} {
+			if err := r.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return err
+			}
+			if metav1.IsControlledBy(obj, city) {
+				if err := r.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: SupervisorConfigMapName(city.Name), Namespace: city.Namespace}}
+	if err := upsert(ctx, r.Client, r.Scheme, city, cm, func() {
+		want := SupervisorConfigMap(city)
+		cm.Labels = want.Labels
+		cm.Data = want.Data
+	}); err != nil {
+		return err
+	}
+	svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: SupervisorAPIServiceName(city.Name), Namespace: city.Namespace}}
+	return upsert(ctx, r.Client, r.Scheme, city, svc, func() {
+		want := CityAPIService(city)
+		svc.Labels = want.Labels
+		svc.Spec.Selector = want.Spec.Selector
+		svc.Spec.Ports = want.Spec.Ports
+		svc.Spec.PublishNotReadyAddresses = want.Spec.PublishNotReadyAddresses
+		if svc.CreationTimestamp.IsZero() { // the type cannot change after creation
+			svc.Spec.Type = want.Spec.Type
+		}
+	})
 }
 
 // applyNetworkPolicies makes the city's NetworkPolicies match the spec, and

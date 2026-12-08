@@ -176,6 +176,9 @@ func validateCityMountPath(p string) error {
 // CRD's schema cannot say. The City is then Failed, with reason InvalidSpec,
 // and nothing is created or changed.
 func ValidateCitySpec(c *gascityv1alpha1.City) error {
+	if err := validateSupervisorAPI(c); err != nil {
+		return err
+	}
 	if p := c.Spec.Supervisor.CityMountPath; p != "" {
 		if err := validateCityMountPath(p); err != nil {
 			return err
