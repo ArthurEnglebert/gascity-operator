@@ -79,6 +79,9 @@ func TestDoltStatefulSetShape(t *testing.T) {
 	if !*sc.RunAsNonRoot || *sc.RunAsUser != 10001 {
 		t.Fatalf("security context = %+v", sc)
 	}
+	if sc.FSGroup == nil || sc.FSGroupChangePolicy == nil || *sc.FSGroupChangePolicy != corev1.FSGroupChangeOnRootMismatch {
+		t.Fatalf("the fsGroup must come with OnRootMismatch: %+v", sc)
+	}
 	if !strings.Contains(sts.Spec.Template.Spec.InitContainers[0].Command[2], "CREATE USER IF NOT EXISTS 'root'@'%'") {
 		t.Fatal("the init container must create root@%")
 	}
@@ -102,6 +105,9 @@ func TestDoltClusterCreatesItsResources(t *testing.T) {
 	sts := getSTS(t, ns, "main-dolt")
 	if !metav1.IsControlledBy(sts, dc) {
 		t.Fatal("the StatefulSet is not owned by the DoltCluster")
+	}
+	if p := sts.Spec.Template.Spec.SecurityContext.FSGroupChangePolicy; p == nil || *p != corev1.FSGroupChangeOnRootMismatch {
+		t.Fatalf("the stored StatefulSet lost fsGroupChangePolicy: %v", p)
 	}
 	svc := &corev1.Service{}
 	if err := k8s.Get(context.Background(), key(ns, "main-dolt"), svc); err != nil {

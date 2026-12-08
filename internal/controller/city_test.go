@@ -251,6 +251,9 @@ func TestCityStatefulSetShape(t *testing.T) {
 	if *pod.SecurityContext.RunAsUser != 10001 || *pod.SecurityContext.FSGroup != 10001 {
 		t.Fatalf("default security context = %+v", pod.SecurityContext)
 	}
+	if p := pod.SecurityContext.FSGroupChangePolicy; p == nil || *p != corev1.FSGroupChangeOnRootMismatch {
+		t.Fatalf("default security context: fsGroupChangePolicy = %v", p)
+	}
 
 	// An existing directory: no git arguments.
 	c.Spec.Source = gascityv1alpha1.CitySource{Existing: &gascityv1alpha1.ExistingSource{}}
@@ -372,6 +375,9 @@ func TestCityCreatesResources(t *testing.T) {
 	}
 	if sts.Spec.VolumeClaimTemplates[0].Name != "data" || sts.Spec.Template.Spec.InitContainers[0].Name != "install" {
 		t.Fatal("volume claim or init container missing")
+	}
+	if p := sts.Spec.Template.Spec.SecurityContext.FSGroupChangePolicy; p == nil || *p != corev1.FSGroupChangeOnRootMismatch {
+		t.Fatalf("the stored StatefulSet lost fsGroupChangePolicy: %v", p)
 	}
 
 	svc := &corev1.Service{}

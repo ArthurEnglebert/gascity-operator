@@ -142,6 +142,60 @@ func TestMoreVolumeMountsFollowTheCityVolume(t *testing.T) {
 
 // --- the user of the sessions' Pods -------------------------------------------
 
+func TestFSGroupChangePolicy(t *testing.T) {
+	const name = "GC_K8S_FS_GROUP_CHANGE_POLICY"
+	policy := func(c *gascityv1alpha1.City) *corev1.PodFSGroupChangePolicy {
+		return CityStatefulSet(c, DoltTarget{Host: "d.example.svc", Port: 3307}, "img").Spec.Template.Spec.SecurityContext.FSGroupChangePolicy
+	}
+
+	// The default context: the Pod and the sessions both get OnRootMismatch.
+	c := podsCity()
+	if p := policy(c); p == nil || *p != corev1.FSGroupChangeOnRootMismatch {
+		t.Fatalf("default context: policy = %v", p)
+	}
+	if v := stsEnv(c)[name].Value; v != "OnRootMismatch" {
+		t.Fatalf("%s = %q", name, v)
+	}
+
+	// A context of the user's that sets an fsGroup gets it too, and the City is not touched.
+	c.Spec.Supervisor.PodSecurityContext = &corev1.PodSecurityContext{FSGroup: ptr.To(int64(3000))}
+	if p := policy(c); p == nil || *p != corev1.FSGroupChangeOnRootMismatch {
+		t.Fatalf("custom context: policy = %v", p)
+	}
+	if v := stsEnv(c)[name].Value; v != "OnRootMismatch" {
+		t.Fatalf("%s = %q", name, v)
+	}
+	if c.Spec.Supervisor.PodSecurityContext.FSGroupChangePolicy != nil {
+		t.Fatal("the City's own security context was modified")
+	}
+
+	// A policy the user chose is kept, and the sessions follow it.
+	c.Spec.Supervisor.PodSecurityContext.FSGroupChangePolicy = ptr.To(corev1.FSGroupChangeAlways)
+	if p := policy(c); *p != corev1.FSGroupChangeAlways {
+		t.Fatalf("explicit policy: %v", *p)
+	}
+	if v := stsEnv(c)[name].Value; v != "Always" {
+		t.Fatalf("%s = %q", name, v)
+	}
+
+	// Without an fsGroup there is nothing to change: no policy, no variable.
+	c.Spec.Supervisor.PodSecurityContext = &corev1.PodSecurityContext{RunAsUser: ptr.To(int64(1000))}
+	if p := policy(c); p != nil {
+		t.Fatalf("no fsGroup: policy = %v", *p)
+	}
+	if _, ok := stsEnv(c)[name]; ok {
+		t.Errorf("%s is passed while there is no fsGroup", name)
+	}
+
+	// The variable is for the sessions' Pods: not passed when they mount no volume.
+	c = podsCity()
+	c.Spec.Sessions.K8s.MountCityVolume = ptr.To(false)
+	c.Spec.Sessions.K8s.VolumeMounts = nil
+	if _, ok := stsEnv(c)[name]; ok {
+		t.Errorf("%s is passed while the sessions mount no volume", name)
+	}
+}
+
 func TestSessionIdentityFollowsTheSupervisor(t *testing.T) {
 	env := stsEnv(podsCity())
 	if env["GC_K8S_RUN_AS_USER"].Value != "10001" || env["GC_K8S_RUN_AS_GROUP"].Value != "10001" || env["GC_K8S_FS_GROUP"].Value != "10001" {
