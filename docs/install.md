@@ -182,7 +182,9 @@ and no `remoteMatch`, `gc` creates no Pod and the operator passes nothing of wha
   in the sessions' Pods, they run as the user, group and `fsGroup` of the supervisor's Pod (from
   `supervisor.podSecurityContext`, or the default 10001, of which the fields that are set are passed). Without
   that, a volume that the two Pods share would not be writable on both sides. Do not set `LINUX_USERNAME` in
-  `supervisor.env` with it: `gc` refuses it next to an explicit user.
+  `supervisor.env` with it: `gc` refuses it next to an explicit user. With an `fsGroup`, the operator also passes
+  `GC_K8S_FS_GROUP_CHANGE_POLICY=OnRootMismatch` (the policy of the supervisor's Pod), for the reason given under
+  "The city volume: access mode" below.
 - **The owner** (`GC_K8S_OWNER_REFERENCE`). The operator passes the `City` as the owner of every session Pod (its
   `apiVersion`, `kind`, `name` and `uid`; the reference is not a controller and does not block deletion). The owner
   is the `City` and not the supervisor's Pod, which is replaced at every restart and whose sessions must outlive it.
@@ -218,6 +220,17 @@ has not been tried on a cluster.
   supervisor, and a `storageClassName` that provides it (NFS, CephFS and the like).
 
 `mountCityVolume: false` removes the constraint, at the price of the copy.
+
+**`fsGroup` and the size of the volume.** With a storage driver that applies the group to the files itself
+(`fsGroupPolicy: File`, as the NFS CSI driver does), the kubelet walks the whole volume each time a Pod that declares
+an `fsGroup` mounts it, and adds the group's write bit to every file (a file in mode 644 becomes 664). That costs time
+in proportion to the number of files, before the container starts, for the supervisor's Pod and for every session
+Pod; it also changes modes that a program may check (`gc` refuses the files of its pack cache once they are 664).
+The operator therefore sets `fsGroupChangePolicy: OnRootMismatch` next to the `fsGroup` of the supervisor's Pod and of
+Dolt's, and passes it to the sessions' Pods: the kubelet then walks the volume only when its root does not already
+have the group and the permissions it wants. A `supervisor.podSecurityContext` that sets an `fsGroup` gets the
+same policy unless it sets one itself; the sessions follow it. There is no field in the `City` for it. The volume of a
+city is the city's own, so it has no reason to be walked again.
 
 ### The pack cache
 
@@ -391,6 +404,7 @@ kubectl -n example logs example-city-0 -c gc
 | `Pending`, reason `OnlyOneCityPerNamespace` | another `City` of the namespace holds the place; the oldest running one keeps it |
 | `Failed`, reason `InvalidSpec` | the message says which field: `cityMountPath` on a path of the operator, two `sessions.k8s.volumeMounts` on one path, a mount below `/workspace` without the city volume or a prebaked image, `egressAllowedCIDRs` that is not a CIDR |
 | a session Pod stays in `ContainerCreating`, `Multi-Attach error` in its events | the city volume is `ReadWriteOnce` and the Pod was placed on another node than the supervisor's: use `ReadWriteMany`, or keep the Pods on one node (section 4) |
+| session Pods stay a long time in `ContainerCreating` on a large city volume, with no `Multi-Attach` or `FailedAttachVolume` event | the kubelet walks the volume to apply the `fsGroup` before it starts the Pod: `kubectl describe pod` shows the wait at the volume mount. The supervisor's Pod must carry `fsGroupChangePolicy: OnRootMismatch` (`kubectl get pod <pod> -o jsonpath='{.spec.securityContext}'`), and the session Pods too, with a `gc` that knows `GC_K8S_FS_GROUP_CHANGE_POLICY` (see "What the operator asks of `gc`"). A Pod made by an older operator keeps the old behaviour until it is replaced |
 | a session cannot write on `/workspace` | the Pod's user and `fsGroup` differ from the volume's: they follow `supervisor.podSecurityContext` (section 4), with a `gc` that knows `GC_K8S_RUN_AS_USER`, `GC_K8S_RUN_AS_GROUP` and `GC_K8S_FS_GROUP` |
 | what a session writes on `/workspace` is not in the supervisor's city | the session Pod copied the city instead of mounting it: the `gc` of the image does not know `GC_K8S_VOLUME_MOUNTS`, or `mountCityVolume` is `false` (`kubectl get pod <pod> -o yaml`, volumes) |
 | deleting the `City` leaves session Pods | the `gc` of the image does not know `GC_K8S_OWNER_REFERENCE` (a Pod made by an older `gc` has no owner): delete them by label, `kubectl delete pods -l app=gc-agent` |
@@ -456,6 +470,7 @@ Read from the code of `gc` v1.5.1 and `main` (`a34ec5761`). The run of `hack/e2e
 | Dolt account other than `root` | not needed in stage 1 | not needed in stage 1 |
 | `[daemon] session_reconciler = "v2"` | n/a | refuses `k8s` and `hybrid`: leave it unset |
 | `GC_K8S_RUN_AS_USER`, `GC_K8S_RUN_AS_GROUP`, `GC_K8S_FS_GROUP`: the user of the sessions' Pods (passed with the city volume) | **absent** | present |
+| `GC_K8S_FS_GROUP_CHANGE_POLICY`: `OnRootMismatch` (or `Always`), the `fsGroupChangePolicy` of the sessions' Pods, passed with `GC_K8S_FS_GROUP` | **absent** | **absent** (not upstream yet) |
 | `GC_K8S_VOLUME_MOUNTS`: JSON `[{"claim", "mount_path", "sub_path", "read_only"}]`; a volume on exactly `/workspace` holds the city | **absent** | **absent** (not upstream yet); **present in the `ville/main` branch of the fork** of section 2 |
 | `GC_K8S_OWNER_REFERENCE`: JSON `{"apiVersion", "kind", "name", "uid"}`, put in `metadata.ownerReferences` of each session Pod | **absent** | **absent** (not upstream yet); **present in the `ville/main` branch of the fork** of section 2 |
 
@@ -466,6 +481,10 @@ before (a copy of the city in an `emptyDir`, no owner, the user of the image). T
 access mode and `cityMountPath` work all the same; what needs the variables is the shared city volume
 (`mountCityVolume`, `volumeMounts`) and the removal of the sessions' Pods with the `City`. `hack/e2e.sh` with
 `AGENT_POD` checks both and fails, naming the variable, on a `gc` that lacks one.
+
+`GC_K8S_FS_GROUP_CHANGE_POLICY` is not upstream yet either. With a `gc` that ignores it, the sessions' Pods are made
+without `fsGroupChangePolicy` and the kubelet walks the volume for each of them; `hack/e2e.sh` with `AGENT_POD` only
+warns about it.
 
 With `v1.5.1`, a city whose sessions need Secrets in their Pods has no `city.toml` way to say so; local sessions
 (`Hybrid` without `remoteMatch`) inherit the supervisor's environment and do not need it.
