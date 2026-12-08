@@ -16,7 +16,7 @@ Three trees of the `gc` repository are read, always **read-only**:
 |---|---|---|
 | **A** | upstream `main` | `772a47ff5` (2026-12-08) |
 | **F** | the integration branch of our fork: upstream plus the fixes we carry (a Dolt account fix, the `volume_mounts` fix, the Pod store-identity fix) | `e3fcb0f99` |
-| **F+** | the fork branch that adds the owner-reference and Secret-reference fixes on top of F, not merged into F at the time of writing | `17fbd5084` |
+| **F+** | the fork branch that adds the owner-reference and Secret-reference fixes on top of F. It was not in F when the study began; the fork's integration branch has since merged it (`0d3671262`). It is read here as a separate tree | `17fbd5084` |
 
 A reference reads `label:path:line`. Documents of `gc` quoted below
 (`docs/reference/exec-session-provider.md`, `engdocs/design/runtime-provider-packs.md`,
@@ -45,15 +45,19 @@ was made without a cluster and without compiling anything.
   built-in Kubernetes provider and the exec provider both use the same
   `runtime.NewTmuxCarrier` over an "exec in the box" connection
   (A:internal/runtime/k8s/provider.go:1158-1159; A:internal/runtime/exec/exec.go:1020-1025).
-  A runtime that serves only `exec` gets nudge, peek, send-keys, interrupt,
-  startup-dialog handling and the agent launch for free.
+  A runtime that serves only `exec` gets nudge, peek, send-keys, interrupt and
+  startup-dialog handling for free. It does **not** get the agent launch: with
+  a welded `start` (no `proc.provision`) the runtime's own `start` creates the
+  box and starts tmux and the agent in it (§3.1, §4.1).
 - **What it would remove from our four carried fixes**: the pod-spec half of
   each — the volume mount, the owner reference, the Secret reference — moves
   into a template that the operator writes. **What it would not remove**: the
-  fix that makes `cmd/gc` give a Pod-bound session the store identity
-  (it tests the provider *name*), and the behaviour behind each pod-spec fix
-  (what "the city is already in the Pod" implies), which the new executable must
-  re-implement and we would own.
+  behaviour behind each pod-spec fix (what "the city is already in the Pod"
+  implies), which the new executable must re-implement and we would own, and
+  **upstream's own name test**: `cmd/gc` gives a session the store identity a Pod
+  verifies only when the provider is named `k8s` or `hybrid`, so it gives it to no
+  runtime by pack. Our fix #5 only widens that test for agents with
+  `session = "tmux"`; with a runtime by pack it becomes moot, not wrong.
 - **What it costs**: one operation is one process and one trip to the cluster's
   API, where the built-in provider keeps connections and a shared informer. The
   protocol's own design notes call this out and name the sidecar mode as the
@@ -95,7 +99,7 @@ was made without a cluster and without compiling anything.
   (RUNTIME-SEL-006). A city that selects a pack runtime and loses the pack runs
   its sessions locally until `gc doctor` is read.
 - Per-agent `session = "<name>"` is **not** a runtime selector: it accepts only
-  `acp` and `tmux` (F:internal/config/provider.go:293-297;
+  `acp` and `tmux` (F:internal/config/provider.go:302-309, `IsValidSessionTransport`;
   A:docs/reference/herdr-provider.md:86-96). One runtime per city (or per
   process), plus the ACP router (F:cmd/gc/providers.go:321-361), plus the
   hybrid provider.
@@ -161,13 +165,18 @@ and `GC_EXEC_DEADLINE_MS` under a deadline (:1480-1500).
 | `[runtimes.<name>]`, collision rules, doctor handshake (SEL-011) | checksummed release-artifact distribution for compiled runtimes (:192-195, :309) — packs "must not carry per-platform compiled binaries" (:186-187) |
 | the handshake and its capabilities, `gc runtime check` / `conformance` | moving `staging.go` out of the contract package (RUNTIME-PLAN-005, A:internal/runtime/REQUIREMENTS.md:207) |
 | host capabilities by registration instead of by name (SEL-014) | "revisit `k8s`/`hybrid` extraction against the proven protocol" (A:engdocs/design/runtime-provider-packs.md:312) |
-| one pack-delivered runtime, replacing a built-in (SEL-012) | |
+| one pack-delivered runtime, replacing a built-in (SEL-012), shipped as **source plus a pinned install step** (`go install module@version`): a compiled Go program the pack installs (A:engdocs/design/runtime-provider-packs.md:186-192, :196-198) | |
 | observe.v1, input fencing, typed input outcomes, un-welded start | |
 
-The distribution row bears on us: a runtime that is a compiled Go program cannot
-travel inside a pack today. It can travel in the **city image**, which this
-operator already ships a reference of (`images/city/Dockerfile`), and be named
-with a PATH `command` or with `exec:/path`.
+The distribution rows bear on us. A pack must not carry per-platform compiled
+binaries (A:engdocs/design/runtime-provider-packs.md:186-187), but a Go runtime
+**can** travel in a pack today as source with a pinned install step, the form the
+one shipped runtime pack uses. Its price is a Go toolchain where the pack is
+installed (the design's own "distribution friction", :292-295); what is still a
+project is only the checksummed download of a compiled artifact. A runtime can
+also travel in the **city image**, which this operator already ships a reference
+of (`images/city/Dockerfile`), with no toolchain at install time, and be named with
+a PATH `command` or with `exec:/path`.
 
 ## 3. Way one: the runtime serves `exec`, `gc` does the rest
 
@@ -175,9 +184,15 @@ with a PATH `command` or with `exec:/path`.
 
 With no `carrier.ops`, `gc` drives the Pod's tmux over the `exec` operation:
 
-- **Launch**: `tmux new-session -d -s main <command>` or `respawn-pane -k` over
-  `exec` for an un-welded start (A:internal/runtime/exec/exec.go:658-700); the
-  welded `start` leaves the launch to the runtime.
+- **Launch, only for an un-welded start**: when the handshake declares
+  `proc.provision` and a way to launch (`proc.launch`, or `proc.exec` with the
+  default carrier), `gc` runs `provision` and then `tmux new-session -d -s main
+  <command>` or `respawn-pane -k` over `exec` itself
+  (A:internal/runtime/exec/exec.go:617-640, :658-700). Without that declaration
+  `provisionBox` falls back to the welded `start` (:620-625) and `launchAgent`
+  returns at once (:660-662): the runtime's `start` provisions the box **and**
+  launches the agent, and a launch-only change costs a `stop` and a `start`
+  instead of a warm respawn (the `Relaunch` comment, :711-714).
 - **Input**: `Nudge` is two `exec` calls — `send-keys -l <text>`, then `Enter`;
   `SendKeys`, `Interrupt` (`C-c`), `ClearScrollback` (`clear-history`) and `Peek`
   (`capture-pane`) are one each (A:internal/runtime/carrier.go:97-145). Text is
@@ -201,8 +216,10 @@ With no `carrier.ops`, `gc` drives the Pod's tmux over the `exec` operation:
 ### 3.2 What stays with the runtime
 
 Creating the box, stopping it, listing the boxes of this city, running a command in
-it (`exec`), reporting whether it exists, and — because the Pod is not on `gc`'s
-host — **putting everything in `start`'s JSON into the Pod**: the work directory,
+it (`exec`), reporting whether it exists, **starting tmux `main` and the agent in
+it when `start` is welded** (the Pod's entrypoint does it in the built-in
+provider; the runtime's is the same contract), and — because the Pod is not on
+`gc`'s host — **putting everything in `start`'s JSON into the Pod**: the work directory,
 overlays, `copy_files`, `pre_start`, `session_setup`, the environment.
 `attach` (the terminal is inherited: A:internal/runtime/exec/exec.go:1197-1199) is
 the runtime's too, or the runtime leaves it unimplemented.
@@ -263,7 +280,15 @@ writes** and the city refers to by name; selected with
 `[session] provider = "exec:/path/gc-runtime-k8s"` (no pack needed) or
 `[runtimes.k8s]` in a pack of ours (delivery independence, §2.4). It declares
 `proc.exec`, `report-attachment`, `report-activity`, `city-scoped`, and not
-`fs.host`.
+`fs.host`. With that set `start` is **welded**: the runtime creates the Pod
+whose entrypoint waits for the readiness markers and then starts tmux `main` with
+the agent command — what the built-in provider's Pod does — and `gc` answers the
+startup dialogs afterwards (A:internal/runtime/exec/exec.go:537-547). The cost is
+the warm relaunch: a launch-only change becomes `stop` + `start`, where the
+built-in provider respawns the pane (A:internal/runtime/k8s/provider.go:547).
+Adding `proc.provision` (with `proc.exec`, default carrier) brings it back:
+`gc` then launches over `exec`, and the runtime owes the `provision` operation
+and a `start`-less Pod. That is a second step, not the first prototype.
 
 The template is a Kubernetes object the operator owns and updates with the `City`:
 a `PodTemplate` (core/v1) or a `ConfigMap` holding a Pod spec. The runtime reads
@@ -279,7 +304,7 @@ metadata and spec, and no controller would act on it. The test for that is in
 | **Volume mount** (`volume_mounts` / `GC_K8S_VOLUME_MOUNTS`, F:internal/config/k8s_volume_mounts.go; F+:internal/runtime/k8s/AGENTS.md:24-52) | config key + env, a validator, "city in place" behaviour, the `/workspace` guards | **the mount itself leaves the code**: `volumes` and `volumeMounts` in the template. **The behaviour stays and moves**: skip staging, wait on the store-ready marker, write nothing onto the controller's city, refuse `LINUX_USERNAME` on a city volume. The runtime derives it from "a claim is mounted at `/workspace`" — same rule, re-implemented, and ours |
 | **Owner reference** (`GC_K8S_OWNER_REFERENCE`, F+:internal/runtime/k8s/provider.go:321; pod.go:681) | JSON in the environment, parsed once, set on every Pod | **leaves the code**: `ownerReferences` in the template's metadata, written by the operator, which knows the `City`'s `uid`. The hazard of AGENTS.md:63-77 stays — a wrong owner makes Kubernetes delete the Pods — and stays the operator's. **(unverified)**: that a Pod created from a template's metadata keeps the reference |
 | **Secrets by reference** (F+:internal/runtime/k8s/pod.go:877, :973 `isSecretEnvName`, :993 `warnLiteralSecretEnv`) | the forwarded environment is copied as literals, then references are appended; the fix skips names declared as references and warns about credential-looking literals | **partly leaves, partly moves**: the Secret references go in the template. The *rule* — a name the template references is dropped from `env` — has to be written again, in the runtime, because `gc` sends every credential it holds as a literal value in `env` by contract (§2.3) |
-| **Store identity for a Pod-bound session** (F:cmd/gc/template_resolve.go:392-440; `k8sSessionStoreIdentityEnv`, F:cmd/gc/bd_env.go:561) | `cmd/gc` adds `GC_K8S_CITY_*`, store root and scope to the session's environment when the provider **can land a session in a Pod** | **does not leave**; see §4.3 |
+| **Store identity for a Pod-bound session** — upstream's mechanism: the name test and the `GC_K8S_CITY_*` environment (A:cmd/gc/template_resolve.go:392-394, :408-441; `k8sSessionStoreIdentityEnv`, A:cmd/gc/bd_env.go:561), read by the provider (A:internal/runtime/k8s/provider.go:282). **Our fix #5** (`7b7a82ecd`, 24 lines in `template_resolve.go`) adds only `agentSessionCanLandInPod` (F:cmd/gc/template_resolve.go:1172-1182), so an agent with `session = "tmux"` under `k8s` or `hybrid` receives the identity too | `cmd/gc` adds `GC_K8S_CITY_*`, store root and scope to the environment of a session whose provider is named `k8s` or `hybrid` (and, with our fix, of a `tmux`-transport agent routed to a Pod) | **nothing left to fix**: for `exec:…` or a pack runtime the upstream name test answers false, with or without #5. What blocks is upstream's name test, not a fix of ours; see §4.3 |
 
 ### 4.3 What is decided in `cmd/gc` and not in a provider
 
@@ -292,11 +317,11 @@ func sessionProviderUsesK8sPods(provider string) bool {
 }
 ```
 
-(F:cmd/gc/template_resolve.go:1186-1188; used at :392). For a runtime named
-anything else, **`gc` does not put the identity in the start config**, and no
+(A:cmd/gc/template_resolve.go:1164-1166, used at :392-394; the same code is in F at
+:1186-1188). For a runtime named anything else, **`gc` does not put the identity in the start config**, and no
 executable can add what `gc` did not compute (the helper that computes it is in
-`cmd/gc`). The same names gate the reload of the Secret, volume and identity
-settings (F:cmd/gc/runtime_registry.go:234-255). So a runtime by pack needs one
+`cmd/gc`: A:cmd/gc/bd_env.go:561). The same names gate the reload of the Secret,
+volume and pod-identity settings (A:cmd/gc/runtime_registry.go:234, :245; F:255). So a runtime by pack needs one
 upstream change before it can replace the built-in provider for a city: a **capability**
 ("sessions of this runtime land in a Pod") in place of the name test. There is a
 precedent in the same file's neighbourhood: the skill and MCP gates were moved from
@@ -439,7 +464,9 @@ namespace** and by the owner of the cluster:
    an **upper bound**. One hour.
 2. **A `PodTemplate` carries what we need.** `kubectl apply` a `PodTemplate` with
    `ownerReferences` in its template metadata, a PVC volume and a Secret reference;
-   create a Pod from `.template` with `kubectl create`; read the Pod back. Ten minutes.
+   extract the template with `kubectl get podtemplate <name> -o jsonpath='{.template}'`
+   (`kubectl create` cannot take it as it is), add `apiVersion: v1` and `kind: Pod`,
+   create the Pod with `kubectl create -f`; read the Pod back. Ten minutes.
 3. **The missing-file case** of §4.6, on a standalone city.
 4. **The store identity** (§4.3): with `exec:` selected, print the start config a
    runtime receives for a rig session, and diff its `env` against the built-in
@@ -458,7 +485,11 @@ Each with the default this study proposes.
    or after its first result. **Default: after: the prototype states them with
    evidence.**
 4. Where the runtime lives if it goes ahead: in this repository (built with the
-   operator) or in a pack of its own. **Default: this repository, installed in the
-   city image; a pack only when upstream ships compiled-runtime distribution.**
+   operator and installed in the city image) or in a pack of its own (source plus a
+   `go install` step). **Default: this repository, in the city image**: the version
+   moves with the operator and no Go toolchain is needed where the city is
+   installed. A pack of ours when we want the runtime to update without a new image;
+   it then costs a Go toolchain at install time, or a checksummed-download step
+   upstream does not ship yet.
 5. Whether the template is a `PodTemplate` or a `ConfigMap`. **Default: `PodTemplate`,
    unless §8.2 shows it does not carry the owner reference.**
