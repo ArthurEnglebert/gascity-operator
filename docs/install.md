@@ -147,6 +147,7 @@ spec:
 | `sessions.provider` | `Hybrid` (default) or `K8s`; `remoteMatch`; `k8s.image`, `resources`, `prebaked`, `priorityClassName`, `imagePullSecrets` (see section 3; default the supervisor's) |
 | `sessions.k8s.mountCityVolume` | default `true`: the sessions' Pods mount the city's volume on `/workspace` (see "The sessions' Pods") |
 | `sessions.k8s.volumeMounts` | more claims for the sessions' Pods: `claimName`, `mountPath`, `subPath`, `readOnly` |
+| `supervisor.api` | absent by default: the supervisor's API stays on the Pod's loopback. Set, it is opened to the listed peers (see "Letting another workload reach the city's API"): `allowMutations`, `verifyKeySecretRef`, `allowUnverified`, `peers` |
 | `network.networkPolicy` | default `true`: the operator makes the city's NetworkPolicies (see "NetworkPolicies") |
 | `network.egressAllowedCIDRs` | when set, limits what the city's Pods may connect to |
 
@@ -279,6 +280,9 @@ touches the other Pods of the namespace, nor the `DoltCluster`, which has its ow
 cluster does not enforce NetworkPolicies** (k3s does, through its embedded controller, unless it was started
 without it).
 
+With `supervisor.api` set, the supervisor's policy is narrower: the namespace is admitted on the agent's port (8080)
+only, and the API's port (8372) only to the `peers` (see "Letting another workload reach the city's API").
+
 The egress is left free. `network.egressAllowedCIDRs` limits it: the Pods may then connect to those ranges, to DNS
 (port 53, any address: the resolver's address is not one the operator knows), to the Pods of the namespace (so to
 Dolt), and to the address of the cluster's API Service as the operator sees it. List what is outside the cluster:
@@ -296,7 +300,9 @@ so does its Pod, which is replaced because the variables above are new in its te
 **Names.** Everything the operator creates is named after the object (`<city>`, `<city>-0`, `<dolt>-dolt`), so
 the API refuses a `City` whose name is not a DNS label starting with a letter (no dot, no capital, no leading digit)
 or is longer than 52 characters, and a `DoltCluster` longer than 47. A longer name would pass the API but leave a
-StatefulSet that can never create its Pod, with nothing to read in the status.
+StatefulSet that can never create its Pod, with nothing to read in the status. With `supervisor.api` the operator
+also makes the Service `<city>-api` and the ConfigMap `<city>-supervisor`; like the others, an object of that name
+that has no owner is taken over, so do not give those names to your own.
 
 **What the seed does.** On the first start, the agent clones the repository (`git clone --depth 1 --branch <ref>`),
 and `gc init --from <clone>/<path> /gc/cities/<name> --no-start --skip-provider-readiness --beads-target external
@@ -306,6 +312,165 @@ Pod. If it dies in the middle, the next start removes what the interrupted seed 
 `source.existing` it never removes anything. A clone that cannot be made, or `gc init` that fails, is retried
 every minute, and the message appears in `status.lastError`. Limits: 5 minutes for the clone, 10 for `gc init`,
 5 for `gc register`: the defaults of the agent's flags, not yet settable from the `City`.
+
+### Letting another workload reach the city's API
+
+The supervisor serves an HTTP API on port 8372 (`GET /v0/cities`, `GET /v0/city/<name>/health`, and, when it
+allows writes, the routes that change a city). Out of the box it listens on the Pod's loopback: nothing outside the
+Pod reaches it, and the operator's own agent and the `gc` commands of the Pod use it from inside. A separate
+workload, such as a dashboard or a controller of your own, can be let in by `spec.supervisor.api`. The field is
+absent by default, and a `City` that does not set it is not changed by it: no object, no port, no file, and the
+supervisor's NetworkPolicy is the one described above.
+
+A complete example: a read-only API, one peer.
+
+```yaml
+apiVersion: gascity.com/v1alpha1
+kind: City
+metadata: {name: example-city}
+spec:
+  source:
+    git: {url: https://git.example.com/team/example-city.git}
+  supervisor:
+    image: registry.example.com/gascity-city:1.5.1
+    api:
+      peers:
+      - podSelector: {matchLabels: {app: viewer}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: viewer}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: viewer}}
+  template:
+    metadata:
+      labels: {app: viewer}          # the label the City's peer names
+    spec:
+      containers:
+      - name: viewer
+        image: registry.example.com/viewer:1
+        env:
+        - {name: CITY_API_URL, value: "http://example-city-api:8372"}
+```
+
+The `viewer` Pod can now `GET http://example-city-api:8372/v0/cities`. A Pod of the namespace without the label
+cannot connect (the connection times out where the cluster enforces NetworkPolicies).
+
+| Setting | What it opens |
+|---|---|
+| `api: {}` (no peer) | The API is served on the Pod's address and the Service `<city>-api` exists, but **no Pod** may connect to its port: the policy admits no one. Useful to prepare a rollout. |
+| `peers[]` | The Pods that may connect to port 8372, and only them. `podSelector` alone selects Pods of the City's namespace; `namespaceSelector` alone selects **every** Pod of the namespaces it matches; both together select the Pods that match `podSelector` in the namespaces that match `namespaceSelector`. An empty selector (`{}`) matches everything it can: `podSelector: {}` admits every Pod of the namespace, the sessions' Pods included. At most 16 peers. A peer that sets neither selector is refused. |
+| `allowMutations: true` | The API accepts writes (it is read-only otherwise). It needs one of the two settings below, or the `City` is refused. |
+| `verifyKeySecretRef: {name, key}` | Writes must carry a signed grant that this key verifies. See below. |
+| `allowUnverified: true` | Writes carry **no** grant. **Every peer you list can then change the supervisor**, and so can anything else that reaches the port: a Pod your policies admit by another rule, a node, a process that can use the Service. Use it only for peers you would give the supervisor's own rights to. Exclusive with `verifyKeySecretRef`. |
+
+**Writes with a key.** `verifyKeySecretRef` names a key of a Secret of the same namespace that holds the verifying
+keys, in the format of `gc`'s `write_auth_verify_key`: `<kid>:<base64 of a 32-byte ed25519 public key>`, several
+separated by commas. `gc-write-mint keygen --kid k1 --out <file>` (in the `gc` source tree, `cmd/gc-write-mint`)
+makes a key pair and prints that entry.
+
+```yaml
+    api:
+      allowMutations: true
+      verifyKeySecretRef: {name: city-write-keys, key: verify}
+      peers:
+      - podSelector: {matchLabels: {app: controller}}
+```
+
+The kubelet hands the key to the supervisor as `GC_CITY_WRITE_PUBKEY`; the operator copies the reference and never
+reads the Secret. A Secret or a key that does not exist keeps the Pod from starting (`CreateContainerConfigError`,
+which `kubectl describe pod` names): the reference is not optional on purpose, since a Pod that started without
+the key would be refused by the supervisor over and over. The operator also sets `write_auth_required`, so a key
+that is empty or malformed makes the supervisor refuse to start instead of serving writes without a grant. The
+operator cannot tell you that first, since it does not read the Secret: a bad key shows as `SupervisorRunning`
+`False` with `supervisorRestarts` going up and a `write-auth:` line in the log of the `gc` container
+(`kubectl logs example-city-0 -c gc`), not as a refused `City`. The peer mints one grant per request; the key pair
+is yours, the private half stays with the peer.
+
+Two things the signature does **not** cover, read from `gc` (`internal/api/writeauth.go`): it gates the routes of a
+city that is already registered (`/v0/city/<name>/…`, `unregister` included), not `POST /v0/city`, which creates
+and registers a city and which `gc` leaves to its own guards (a request header that any client can set, and
+read-only mode). And **reads are not gated**: every peer reads everything the API serves, including the cities'
+state. Admit as peers only the workloads that may do both.
+
+**What the operator makes.**
+
+- `supervisor.toml`, in the ConfigMap `<city>-supervisor`, mounted read-only on `/gc/home/.gc/supervisor.toml`,
+  the path `gc` reads (`$HOME/.gc/supervisor.toml`, `HOME=/gc/home`). It sets `bind = "0.0.0.0"`, `port = 8372`,
+  `allowed_hosts` (below), and, as asked, `allow_mutations`, `write_auth_required` or
+  `write_auth_allow_unverified`. `gc` reads it, never writes it. A `supervisor.toml` that you put on the volume by
+  hand is hidden while the field is set, and is back (as it was) when the field is removed; the kubelet may leave
+  an empty `supervisor.toml` file there as the mount point, which `gc` reads as "all defaults".
+- The Service `<city>-api` (ClusterIP, port 8372) on the supervisor's Pod. It publishes the Pod's address before the
+  Pod is ready: the API answers from the start of the supervisor, long before the city is open.
+- The port 8372 on the container, and the policy below.
+
+`gc` answers a request whose `Host` is neither a loopback name nor in `allowed_hosts` with `421`, even a `GET`. The
+operator lists the Service's names, so a client that uses them just works: `example-city-api`,
+`example-city-api.<namespace>`, `example-city-api.<namespace>.svc` and
+`example-city-api.<namespace>.svc.cluster.local`. Another workload that reaches the Service from a different
+namespace uses the `.svc` form; a cluster whose domain is not `cluster.local` must use the first three. A client that
+connects by the Pod's IP, or through an Ingress or a name of your own, gets `421`: there is no field to add a name
+yet.
+
+**The NetworkPolicy.** Without the field, the supervisor's policy admits every Pod of the namespace on every port, as
+it always did. That is harmless while nothing listens on the Pod's address but the agent's port, and it is not once
+the API does: policies add up, so no other policy could take that admission back, and every session Pod would reach
+an API that may accept writes. With the field, the policy admits the namespace on **8080 only**, the operator's
+namespace on 8080 as before, and the peers on **8372 only**. What the sessions' Pods reach in the supervisor's Pod,
+from the code of `gc` (`origin/ville/main`; nothing was run in a cluster for this):
+
+- `gc` opens no listener on the Pod's address other than the supervisor's API (and the agent's port, which is the
+  operator's own). The `[api]` table of a city's `city.toml`, which would start another, is ignored under the
+  supervisor (`gc` logs that). Its other listeners are on the loopback (the callback of `gc registry login`), unix
+  sockets (the ACP and the control socket), and the managed local Dolt, which binds to the loopback unless told
+  otherwise and which a city under the operator does not use (its Dolt is the `DoltCluster`).
+- Nothing in the environment `gc` builds for a session's Pod (`buildPod`, `buildPodEnv`) names the supervisor's
+  address: it carries the session's own variables and the store's address (the Dolt Service), and
+  `GC_SUPERVISOR_URL` is set only for the commands the supervisor itself runs, and only for a loopback URL. A `gc`
+  command run in a session's Pod looks for `supervisor.toml` under its own `HOME`, which is not the supervisor's.
+- The supervisor reaches a session by the Kubernetes API (`exec`), which is outgoing from the supervisor's Pod and
+  not subject to this policy.
+
+So the sessions' Pods are not expected to need anything of the supervisor's Pod; the agent's port stays open to the
+namespace because an operator that runs in the City's own namespace is admitted by that rule. If your own
+workloads connect to the supervisor's Pod on another port, add a policy of your own: policies add up. With
+`network.networkPolicy: false` the operator makes none, the `peers` are **not enforced**, and the Service is open to
+whatever your cluster lets through.
+
+**A change restarts the Pod.** `gc` reads `supervisor.toml` once, at start, and `bind`, `allow_mutations` and
+`allowed_hosts` are not re-read by `gc supervisor reload` (it only re-reads a verify key given in the file, and not
+one given by `GC_CITY_WRITE_PUBKEY`, which is the operator's way). The operator therefore puts a hash of the file on
+the Pod template: setting the field, removing it, or changing `allowMutations`, `verifyKeySecretRef` or
+`allowUnverified` replaces the Pod, on the same volume, without a new seed, like a change of image. Changing the
+`peers` changes the NetworkPolicy only and restarts nothing. Rotating the key *in* its Secret changes nothing in a
+running Pod (see "Rotating a secret"): delete the Pod. The ConfigMap is checked on the operator's periodic pass, not
+by a watch.
+
+**When the settings cannot work, the `City` says so.** `allowMutations` with neither `verifyKeySecretRef` nor
+`allowUnverified` would make the supervisor refuse to start. The operator refuses it first: `Failed`, reason
+`InvalidSpec`, the cause in the message of `Ready`, nothing created or changed, and a Pod already running keeps
+running with the settings it has. The same for both a key and the acknowledgement, a peer with no selector, a
+selector that is not valid, and `GC_CITY_WRITE_PUBKEY`, `GC_CITY_WRITE_REQUIRED` or
+`GC_CITY_WRITE_ALLOW_UNVERIFIED` in `supervisor.env` while the field is present (the field owns them).
+
+**Limits.**
+
+- The bind is IPv4 (`0.0.0.0`). An IPv6-only cluster is not covered.
+- The `gc` that the operator expects knows these settings in v1.5.1 and in `main` (read in the code of both; not
+  run). The route `POST /v0/city` and the grant scope are as described above for `ville/main`.
+- This was not run in a cluster. `hack/e2e.sh` has an optional step for it (`API_PEER=1`, below).
+
+To check by hand, from a Pod with the peer's label and from one without:
+
+```sh
+kubectl run peer --rm -it --restart=Never --labels app=viewer --image=curlimages/curl -- \
+  curl -sS -m 5 http://example-city-api:8372/v0/cities
+kubectl run other --rm -it --restart=Never --image=curlimages/curl -- \
+  curl -sS -m 5 http://example-city-api:8372/v0/cities    # times out
+kubectl logs example-city-0 -c gc | grep -i unverified    # the supervisor names its posture
+```
 
 ## 5. Pass secrets
 
@@ -418,6 +583,11 @@ kubectl -n example logs example-city-0 -c gc
 | `Starting`, the Pod is not ready, `lastError` "waiting for the Dolt server" | the Dolt Service does not answer from the city Pod: a NetworkPolicy, or Dolt is down |
 | `Degraded`, `Ready=False`, `lastError` "the city does not open: provider catalog is missing referenced providers…" | the `city.toml` uses a provider it does not declare: add it (section 8, "Declare the provider") |
 | the container is refused with `runAsNonRoot and image has non-numeric user` | the image's `USER` is a name: make it a number (section 2) |
+| `Failed`, `InvalidSpec`, the message names `supervisor.api` | `allowMutations` without `verifyKeySecretRef` or `allowUnverified`, both of them, a peer with no selector, or a variable the field owns in `supervisor.env`: fix the `City`; a Pod already running is not touched |
+| the Pod is `CreateContainerConfigError` after `verifyKeySecretRef` | the Secret or the key does not exist in the namespace |
+| `supervisorRestarts` keeps going up after `verifyKeySecretRef`, with `write-auth:` in the log of the `gc` container | the key in the Secret is empty or is not `<kid>:<base64 of 32 bytes>`: the operator does not read the Secret and cannot check it |
+| a peer gets `421` from the API | it used a name that is not the Service's (an IP, an Ingress): use `<city>-api[.<namespace>[.svc]]` |
+| a peer's connection to the API times out | it matches no `peers` selector (check the labels of its Pod, and the namespace labels for a `namespaceSelector`), or `network.networkPolicy` is `false` and a policy of yours refuses it |
 | `SupervisorRunning` stays `Unknown` | the operator cannot read the agent: outside the cluster, or a NetworkPolicy between namespaces (the city's own lets the operator's namespace reach the agent's port; another policy of yours may not) |
 
 **Declare the provider.** An agent that uses a provider the `city.toml` does not declare stops the whole city from
@@ -463,6 +633,7 @@ Read from the code of `gc` v1.5.1 and `main` (`a34ec5761`). The run of `hack/e2e
 | `gc supervisor run`, API on `127.0.0.1:8372`: `GET /health` with `version`, `GET /v0/cities`, `GET /v0/city/<name>/health` (404 until open) | yes | yes |
 | `gc init --from DIR TARGET --name --skip-provider-readiness --no-start --beads-target external --beads-transport direct --dolt-host/port/database` (`--no-start` skips registration and supervisor start) | flags present | yes |
 | `gc register DIR --name N`: registers before its final `HOME` check | may exit non-zero when `HOME` differs from the passwd home; tolerated | same check |
+| `$HOME/.gc/supervisor.toml` (`bind`, `port`, `allow_mutations`, `allowed_hosts`, `write_auth_required`, `write_auth_allow_unverified`) and `GC_CITY_WRITE_PUBKEY`, read once at start; a non-loopback bind with `allow_mutations` and neither a key nor the acknowledgement is refused at boot; a request whose `Host` is not listed gets 421. Used only with `spec.supervisor.api` | keys present (read in the code, not run) | present, and the same on `ville/main` |
 | `GC_SUPERVISOR_PRESERVE_SESSIONS_ON_SIGNAL`: SIGTERM keeps the sessions | present | present |
 | `GC_SESSION=hybrid\|k8s`, `GC_HYBRID_REMOTE_MATCH`, `GC_K8S_IMAGE`, `_NAMESPACE`, `_SERVICE_ACCOUNT`, `_CPU/MEM_REQUEST/LIMIT`, `_PREBAKED`, `_PRIORITY_CLASS_NAME` | present | present |
 | `[session.k8s] secret_env`, `secret_mounts` in `city.toml` | **absent** | present |
