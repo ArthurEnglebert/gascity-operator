@@ -173,10 +173,21 @@ city_condition() { # TYPE -> status
 store_reachable_is() { [ "$(city_condition StoreReachable)" = "$1" ]; }
 supervisor_restarts_above() { [ "$(jp_city '{.status.supervisorRestarts}')" -gt "$1" ]; }
 
-# state_field NAME: a number of the agent's /state document, read through the API server (no curl in the Pod,
-# no port-forward: the one of step 5 is gone with the Pod of step 6).
+# state_field NAME: a number of the agent's /state document, read through a port-forward of its own (the one of
+# step 5 is gone with the Pod of step 6). Not through the API server's proxy: that connection comes from the
+# control plane's node, which the city's NetworkPolicy does not admit when the Pod runs on another node (seen:
+# 502 from the proxy, and this check timing out with a healthy Pod).
 state_field() {
-  kubectl get --raw "/api/v1/namespaces/$NS/pods/$CITY-0:8080/proxy/state" | sed -n "s/.*\"$1\":\([0-9][0-9]*\).*/\1/p"
+  local pf doc=""
+  kubectl -n "$NS" port-forward "pod/$CITY-0" 18081:8080 >/dev/null 2>&1 &
+  pf=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    doc="$(curl -fsS -m 2 http://127.0.0.1:18081/state 2>/dev/null)" && break
+    sleep 1
+  done
+  kill "$pf" 2>/dev/null || true
+  wait "$pf" 2>/dev/null || true
+  printf '%s' "$doc" | sed -n "s/.*\"$1\":\([0-9][0-9]*\).*/\1/p"
 }
 
 # pod_supervisors prints "COUNT PID PPID" of the processes whose command line is `gc supervisor run`, whether gc
