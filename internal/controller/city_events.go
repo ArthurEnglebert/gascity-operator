@@ -15,6 +15,7 @@ const (
 	ReasonSeedFailed          = "SeedFailed"
 	ReasonRegisterFailed      = "RegisterFailed"
 	ReasonSupervisorRestarted = "SupervisorRestarted"
+	ReasonSupervisorNodeLost  = "SupervisorNodeLost"
 )
 
 // maxEventNote bounds the text of an event: the API allows 1 kB, and a rune
@@ -61,4 +62,15 @@ func (r *CityReconciler) emitEvents(city *gascityv1alpha1.City, st *agentstate.S
 		r.Recorder.Eventf(city, nil, corev1.EventTypeWarning, ReasonSupervisorRestarted, "Restarting",
 			"The agent started gc supervisor run again (%d restarts in all).", st.SupervisorRestarts)
 	}
+}
+
+// emitNodeLost writes the Warning of an episode of SupervisorNodeLost, with
+// the text of the condition: the gesture and its warning. The caller says it
+// once, when the condition was not True before. Node and Pod names are DNS
+// names, so the text stays well under the 1 kB the API allows.
+func (r *CityReconciler) emitNodeLost(city *gascityv1alpha1.City, msg string) {
+	if r.Recorder == nil {
+		return
+	}
+	r.Recorder.Eventf(city, nil, corev1.EventTypeWarning, ReasonSupervisorNodeLost, "Waiting", "%s", msg)
 }

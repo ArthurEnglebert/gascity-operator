@@ -1599,6 +1599,13 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - nodes
+  - pods
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
   - serviceaccounts
   - services
   verbs:

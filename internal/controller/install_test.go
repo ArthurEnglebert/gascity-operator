@@ -128,8 +128,9 @@ func TestInstallContents(t *testing.T) {
 	}
 }
 
-// The role file that ships with the operator must grant nothing on Secrets,
-// Pods or Roles.
+// The role file that ships with the operator must grant nothing on Secrets or
+// Roles, and on Pods and Nodes no more than a read by name (the supervisor
+// Pod and its node: SupervisorNodeLost), never a list, a watch or a delete.
 func TestShippedRoleHasNoSecretsPodsOrRoles(t *testing.T) {
 	b, err := os.ReadFile(repo("config", "rbac", "role.yaml"))
 	if err != nil {
@@ -142,7 +143,9 @@ func TestShippedRoleHasNoSecretsPodsOrRoles(t *testing.T) {
 	for _, rule := range role.Rules {
 		for _, res := range rule.Resources {
 			switch {
-			case res == "*", res == "secrets", res == "pods", strings.HasPrefix(res, "pods/"), res == "roles", res == "clusterroles" && !onlyBind(rule):
+			case res == "*", res == "secrets", res == "roles", strings.HasPrefix(res, "pods/"), res == "clusterroles" && !onlyBind(rule):
+				t.Errorf("the operator role grants %q: %+v", res, rule)
+			case (res == "pods" || res == "nodes") && !(len(rule.Verbs) == 1 && rule.Verbs[0] == "get"):
 				t.Errorf("the operator role grants %q: %+v", res, rule)
 			}
 		}
@@ -242,6 +245,19 @@ func TestReconcilesUnderShippedRBAC(t *testing.T) {
 	}
 	if err := op.List(ctx, &corev1.PodList{}, client.InNamespace(ns)); !apierrors.IsForbidden(err) {
 		t.Fatalf("listing Pods did not give 403: %v", err)
+	}
+	if err := op.List(ctx, &corev1.NodeList{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("listing Nodes did not give 403: %v", err)
+	}
+	if err := op.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "anything", Namespace: ns}}); !apierrors.IsForbidden(err) {
+		t.Fatalf("deleting a Pod did not give 403 (%v): the operator must not be able to force-delete the supervisor", err)
+	}
+	// What the check of SupervisorNodeLost reads, by name: allowed (404, not 403).
+	if err := op.Get(ctx, key(ns, "anything"), &corev1.Pod{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("reading a Pod by name did not give 404 (%v): the node-loss check would fail", err)
+	}
+	if err := op.Get(ctx, key("", "no-such-node"), &corev1.Node{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("reading a Node by name did not give 404 (%v): the node-loss check would fail", err)
 	}
 	escalation := &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{Name: "escalation", Namespace: ns},
