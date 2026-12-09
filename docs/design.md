@@ -1678,6 +1678,14 @@ object is gone (a fixed delay in the controller manager, version dependent,
 **unverified here**, U11) — so recovery by force deletion costs
 `forceDeleteAfter` **plus** that delay on such storage.
 
+*Implemented so far (stage 1): the signal only.* The `City` carries the condition `SupervisorNodeLost` (the node
+under the supervisor Pod `NotReady` or `Unknown` for `--node-lost-after`, 2 min by default; or the Pod terminating
+past its grace period on a node that is not `Ready`), the phase is `Degraded`, one `Warning` event is written per
+episode, and the message names `kubectl delete pod <city>-0 --namespace <ns> --force --grace-period=0` with the
+warning that it is only for a node that is really off. The operator reads the Pod and the Node by name (`get` only,
+no watch: the periodic pass finds them) and deletes nothing. `ForceDeleteAfter`, the lease and the `out-of-service`
+taint remain below, not yet.
+
 **`recovery.nodeLoss: Wait`** (default): the operator does nothing. The supervisor
 is `Degraded` (`NodeUnreachable`) and so is the `City`, until the node
 returns or an administrator deletes the node or the Pod. The safe procedure it
