@@ -1341,7 +1341,13 @@ first draft wants, so the real rules are:
 - **Pods.** `get/list/watch/delete` on Pods (agent-Pod sweep, [§12.5](#125-cleaning-up-terminated-agent-pods);
   force deletion of a supervisor Pod, [§12.4](#124-node-loss-and-the-lease)); `get/list/watch` on
   Nodes (node loss) and on PersistentVolumes and StorageClasses (**to refuse
-  node-local volumes**, [§12.4](#124-node-loss-and-the-lease)).
+  node-local volumes**, [§12.4](#124-node-loss-and-the-lease)). *That is the target
+  of the later stages. Implemented so far, the operator reads **no Pod** (a Pod
+  carries the environment of its containers, written in clear by other people): it
+  has `get` on Nodes and `list` on EndpointSlices, which is how it finds the node of
+  the supervisor ([§12.4](#124-node-loss-and-the-lease)), and a test refuses any
+  right on Pods in the shipped role. A stage that needs to read or delete a Pod
+  adds the right then, with its reason.*
 - **Scope.** A ClusterRole bound by a ClusterRoleBinding applies to **every
   namespace**; RBAC cannot say "namespaces that hold a `City`". Choose per
   deployment: (i) cluster-wide (default, widest blast radius), or (ii)
@@ -1677,6 +1683,16 @@ is detached, which for an unhealthy node waits for a timeout after the Pod
 object is gone (a fixed delay in the controller manager, version dependent,
 **unverified here**, U11) — so recovery by force deletion costs
 `forceDeleteAfter` **plus** that delay on such storage.
+
+*Implemented so far (stage 1): the signal only.* The `City` carries the condition `SupervisorNodeLost` (the node
+under the supervisor Pod `NotReady` or `Unknown` for `--node-lost-after`, 2 min by default), the phase is
+`Degraded`, one `Warning` event is written per episode, and the message names
+`kubectl delete pod <city>-0 --namespace <ns> --force --grace-period=0` with the warning that it is only for a node
+that is really off. The operator **reads no Pod**: the node comes from the `EndpointSlice` of the city's headless
+Service (which publishes the Pod's address ready or not; `targetRef` names the Pod, `nodeName` its node), listed by
+the Service's label (`list` on `endpointslices`, the names being generated), then the Node is read by name (`get`).
+No watch: the periodic pass finds them. It deletes nothing. `ForceDeleteAfter`, the lease and the `out-of-service`
+taint remain below, not yet.
 
 **`recovery.nodeLoss: Wait`** (default): the operator does nothing. The supervisor
 is `Degraded` (`NodeUnreachable`) and so is the `City`, until the node

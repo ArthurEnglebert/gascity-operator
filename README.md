@@ -91,7 +91,12 @@ example-city   Ready   True    v1.5.1   12m
 
 `phase` is `Pending`, `Seeding`, `Starting`, `Ready`, `Degraded` or `Failed`. Conditions: `Ready` (the city
 answers on the supervisor's route), `SupervisorRunning` (the agent says `gc supervisor run` is alive),
-`StoreReachable` (the operator opened a TCP connection to the Dolt Service; **it never restarts anything**).
+`StoreReachable` (the operator opened a TCP connection to the Dolt Service; **it never restarts anything**),
+`SupervisorNodeLost` (the node under the supervisor Pod has not been `Ready` for 2 minutes: the phase is then
+`Degraded`, one `Warning` event is written, and both give the command that deletes the Pod by force, **to be run
+only if the node is really off**, since a second supervisor could otherwise write into the same volume. The
+operator finds the node in the `EndpointSlice` of the city's Service and reads **no Pod**; `docs/install.md`,
+"A lost node").
 `status.gcVersion` is what `gc` reports, `status.lastError` is the last message the agent composed itself (for a city that does not open, or a `gc register` that fails, a bounded excerpt of the reason `gc` gives; the first also ends the message of `Ready`), and
 `status.supervisorRestarts` counts the restarts of `gc` by the agent (a start that fails only because another `gc supervisor run` held the place is not one). Command output (a failed `git clone`, for
 example) goes to the container's log, never to the status: `kubectl logs example-city-0 -c gc`.
@@ -105,7 +110,8 @@ These are left out of stage 1 on purpose; they depend on changes in `gc` or on s
   inside the namespace, if your cluster enforces NetworkPolicies. Do not put anything on this Dolt that you
   would not put on a root account without a password.
 - The lease, and recovery by itself after a lost node (`NodeLossSafe`); the Pod stays where it is until
-  Kubernetes moves it.
+  Kubernetes moves it, or until you delete it by force as `SupervisorNodeLost` tells you (the operator deletes
+  nothing: **not yet**). The same signal for the Dolt Pod is not there either.
 - A mayor in a Pod of its own, a volume per mayor, a switch per mayor, mayor discovery. Under `Hybrid` (the
   default) the mayor is a local session of the city Pod, which is what works with `gc` today.
 - Sweeping terminated session Pods.

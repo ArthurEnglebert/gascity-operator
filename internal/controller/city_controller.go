@@ -11,6 +11,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -41,6 +42,9 @@ type CityReconciler struct {
 	// operator sees it (KUBERNETES_SERVICE_HOST). It is added to the egress
 	// of a city that limits it.
 	APIServerHost string
+	// NodeLostAfter is how long the node of the supervisor Pod must have been
+	// not Ready before the City says so. Zero means DefaultNodeLostAfter.
+	NodeLostAfter time.Duration
 	// Recorder writes the events on the City. Nil means none.
 	Recorder events.EventRecorder
 	// Now is injectable for tests.
@@ -49,7 +53,10 @@ type CityReconciler struct {
 
 // The operator reads no Secret, no Pod and creates no Role: none of them
 // appears below, and the role file generated from these markers is checked by
-// a test.
+// a test. To say that the node of the supervisor is lost it reads one Node, by
+// name, and lists the EndpointSlices of the city's namespace (their names are
+// generated, so there is no get by name): they hold the name of the Pod and of
+// its node, and nothing of what the Pod runs. It deletes no Pod.
 //
 // +kubebuilder:rbac:groups=gascity.com,resources=cities,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gascity.com,resources=cities/status,verbs=get;update;patch
@@ -63,6 +70,8 @@ type CityReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=gascity-supervisor
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get
+// +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=list
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
@@ -128,7 +137,9 @@ func (r *CityReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	state, agentErr := r.Reader.Read(ctx, city)
 
 	prevErr, prevRestarts := city.Status.LastError, city.Status.SupervisorRestarts
-	r.fillStatus(city, sts, storeErr, state, agentErr)
+	wasLost := meta.IsStatusConditionTrue(city.Status.Conditions, ConditionSupervisorNodeLost)
+	loss := r.supervisorNodeLoss(ctx, city)
+	r.fillStatus(city, sts, storeErr, state, agentErr, loss)
 	if err := r.Status().Update(ctx, city); err != nil {
 		return ctrl.Result{RequeueAfter: requeueCity}, err
 	}
@@ -136,6 +147,10 @@ func (r *CityReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	// once that status is stored: a pass that is repeated says nothing twice.
 	if state != nil && agentErr == nil {
 		r.emitEvents(city, state, prevErr, prevRestarts)
+	}
+	// One event per episode: the condition stored before this pass was not True.
+	if loss.lost() && !wasLost {
+		r.emitNodeLost(city, loss.Message)
 	}
 	return ctrl.Result{RequeueAfter: requeueCity}, nil
 }
@@ -348,11 +363,20 @@ func (r *CityReconciler) applyNetworkPolicies(ctx context.Context, city *gascity
 }
 
 // fillStatus writes phase, conditions and what the agent reported.
-func (r *CityReconciler) fillStatus(city *gascityv1alpha1.City, sts *appsv1.StatefulSet, storeErr error, st *agentstate.State, agentErr error) {
+func (r *CityReconciler) fillStatus(city *gascityv1alpha1.City, sts *appsv1.StatefulSet, storeErr error, st *agentstate.State, agentErr error, loss nodeLoss) {
 	gen := city.Generation
 	s := &city.Status
 	s.ObservedGeneration = gen
 	conds := &s.Conditions
+
+	setCondition(conds, gen, ConditionSupervisorNodeLost, loss.Status, loss.Reason, loss.Message)
+	if loss.lost() {
+		// Starting would say that the Pod is on its way; it is not. Whatever
+		// the agent reports (it may still answer when only the kubelet is
+		// gone), the city is Degraded until the node is back or the Pod is
+		// deleted.
+		defer func() { s.Phase = gascityv1alpha1.CityPhaseDegraded }()
+	}
 
 	if storeErr == nil {
 		setCondition(conds, gen, ConditionStoreReachable, metav1.ConditionTrue, ReasonStoreAnswers, "The Dolt Service accepts connections.")
@@ -362,7 +386,12 @@ func (r *CityReconciler) fillStatus(city *gascityv1alpha1.City, sts *appsv1.Stat
 
 	if st == nil || agentErr != nil {
 		setCondition(conds, gen, ConditionSupervisorRunning, metav1.ConditionUnknown, ReasonAgentUnreachable, "The city agent cannot be reached.")
-		setCondition(conds, gen, ConditionReady, metav1.ConditionFalse, ReasonWaitingForPod, "The city agent cannot be reached; the Pod may be starting.")
+		if loss.lost() {
+			setCondition(conds, gen, ConditionReady, metav1.ConditionFalse, ReasonNodeLost,
+				"The city agent cannot be reached and the node of the supervisor Pod is lost; see the "+ConditionSupervisorNodeLost+" condition.")
+		} else {
+			setCondition(conds, gen, ConditionReady, metav1.ConditionFalse, ReasonWaitingForPod, "The city agent cannot be reached; the Pod may be starting.")
+		}
 		s.Phase = cityPhase(sts.Status.Replicas > 0, nil, "")
 		return
 	}
