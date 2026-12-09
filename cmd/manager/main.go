@@ -8,6 +8,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -66,18 +67,18 @@ func main() {
 		LeaderElectionID:           "gascity-operator.gascity.com",
 		LeaderElectionNamespace:    leaderElectNS,
 		LeaderElectionResourceLock: "leases",
-		// The operator reads no Secret. It reads one Pod (the supervisor's) and
-		// the Node under it, by name, to say that the node is lost. Those
-		// reads, and any other of a Secret or a Pod, go straight to the API
-		// server, where the operator's role refuses all but a get by name,
-		// instead of starting an informer that would watch every Secret and
-		// Pod of the cluster. ConfigMaps (the one that holds supervisor.toml)
-		// are read the same way, by name: the operator's role cannot list or
-		// watch them, and it keeps no copy of the cluster's ConfigMaps. Their
-		// drift, and the state of a node, are found by the periodic pass, not
-		// by a watch.
+		// The operator reads no Secret and no Pod. It reads a Node by name and
+		// lists EndpointSlices to say that the node of a supervisor is lost.
+		// Those reads, and any other of a Secret or a Pod, go straight to the
+		// API server, where the operator's role refuses all but what it needs,
+		// instead of starting an informer that would watch every Secret, Pod,
+		// Node and EndpointSlice of the cluster. ConfigMaps (the one that holds
+		// supervisor.toml) are read the same way, by name: the operator's role
+		// cannot list or watch them, and it keeps no copy of the cluster's
+		// ConfigMaps. Their drift, and the state of a node, are found by the
+		// periodic pass, not by a watch.
 		Client: client.Options{Cache: &client.CacheOptions{
-			DisableFor: []client.Object{&corev1.Secret{}, &corev1.Pod{}, &corev1.Node{}, &corev1.ConfigMap{}},
+			DisableFor: []client.Object{&corev1.Secret{}, &corev1.Pod{}, &corev1.Node{}, &discoveryv1.EndpointSlice{}, &corev1.ConfigMap{}},
 		}},
 	})
 	if err != nil {

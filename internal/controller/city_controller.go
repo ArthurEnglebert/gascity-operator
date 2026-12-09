@@ -51,10 +51,12 @@ type CityReconciler struct {
 	Now func() time.Time
 }
 
-// The operator reads no Secret and creates no Role: neither appears below, and
-// the role file generated from these markers is checked by a test. It reads one
-// Pod, the supervisor's, and its Node, by name and never in a list: that is how
-// the City knows the node is lost. It deletes no Pod.
+// The operator reads no Secret, no Pod and creates no Role: none of them
+// appears below, and the role file generated from these markers is checked by
+// a test. To say that the node of the supervisor is lost it reads one Node, by
+// name, and lists the EndpointSlices of the city's namespace (their names are
+// generated, so there is no get by name): they hold the name of the Pod and of
+// its node, and nothing of what the Pod runs. It deletes no Pod.
 //
 // +kubebuilder:rbac:groups=gascity.com,resources=cities,verbs=get;list;watch
 // +kubebuilder:rbac:groups=gascity.com,resources=cities/status,verbs=get;update;patch
@@ -68,7 +70,8 @@ type CityReconciler struct {
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=gascity-supervisor
-// +kubebuilder:rbac:groups="",resources=nodes;pods,verbs=get
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get
+// +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=list
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete

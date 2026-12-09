@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 
@@ -128,9 +129,9 @@ func TestInstallContents(t *testing.T) {
 	}
 }
 
-// The role file that ships with the operator must grant nothing on Secrets or
-// Roles, and on Pods and Nodes no more than a read by name (the supervisor
-// Pod and its node: SupervisorNodeLost), never a list, a watch or a delete.
+// The role file that ships with the operator must grant nothing on Secrets,
+// Pods or Roles. What it reads to say that a node is lost (SupervisorNodeLost)
+// is a Node by name and the EndpointSlices of one namespace: no more than that.
 func TestShippedRoleHasNoSecretsPodsOrRoles(t *testing.T) {
 	b, err := os.ReadFile(repo("config", "rbac", "role.yaml"))
 	if err != nil {
@@ -143,10 +144,10 @@ func TestShippedRoleHasNoSecretsPodsOrRoles(t *testing.T) {
 	for _, rule := range role.Rules {
 		for _, res := range rule.Resources {
 			switch {
-			case res == "*", res == "secrets", res == "roles", strings.HasPrefix(res, "pods/"), res == "clusterroles" && !onlyBind(rule):
+			case res == "*", res == "secrets", res == "pods", strings.HasPrefix(res, "pods/"), res == "roles", res == "clusterroles" && !onlyBind(rule):
 				t.Errorf("the operator role grants %q: %+v", res, rule)
-			case (res == "pods" || res == "nodes") && !(len(rule.Verbs) == 1 && rule.Verbs[0] == "get"):
-				t.Errorf("the operator role grants %q: %+v", res, rule)
+			case res == "nodes" && !onlyVerbs(rule, "get"), res == "endpointslices" && !onlyVerbs(rule, "list"):
+				t.Errorf("the operator role grants more than it needs on %q: %+v", res, rule)
 			}
 		}
 		for _, v := range rule.Verbs {
@@ -159,6 +160,11 @@ func TestShippedRoleHasNoSecretsPodsOrRoles(t *testing.T) {
 
 func onlyBind(r rbacv1.PolicyRule) bool {
 	return len(r.Verbs) == 1 && r.Verbs[0] == "bind" && len(r.ResourceNames) == 1 && r.ResourceNames[0] == SupervisorClusterRole
+}
+
+// onlyVerbs says that the rule grants exactly the verb given and no other.
+func onlyVerbs(r rbacv1.PolicyRule, verb string) bool {
+	return len(r.Verbs) == 1 && r.Verbs[0] == verb
 }
 
 // The installation applies to a real API server (a dry run), and the samples
@@ -246,18 +252,28 @@ func TestReconcilesUnderShippedRBAC(t *testing.T) {
 	if err := op.List(ctx, &corev1.PodList{}, client.InNamespace(ns)); !apierrors.IsForbidden(err) {
 		t.Fatalf("listing Pods did not give 403: %v", err)
 	}
-	if err := op.List(ctx, &corev1.NodeList{}); !apierrors.IsForbidden(err) {
-		t.Fatalf("listing Nodes did not give 403: %v", err)
+	if err := op.Get(ctx, key(ns, "anything"), &corev1.Pod{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("reading a Pod by name did not give 403: %v", err)
 	}
 	if err := op.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "anything", Namespace: ns}}); !apierrors.IsForbidden(err) {
 		t.Fatalf("deleting a Pod did not give 403 (%v): the operator must not be able to force-delete the supervisor", err)
 	}
-	// What the check of SupervisorNodeLost reads, by name: allowed (404, not 403).
-	if err := op.Get(ctx, key(ns, "anything"), &corev1.Pod{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("reading a Pod by name did not give 404 (%v): the node-loss check would fail", err)
-	}
+	// What the check of SupervisorNodeLost reads: a Node by name and the
+	// EndpointSlices of a namespace. Allowed (404 or an empty list, not 403), and
+	// nothing wider: no list of Nodes, no watch, no write.
 	if err := op.Get(ctx, key("", "no-such-node"), &corev1.Node{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("reading a Node by name did not give 404 (%v): the node-loss check would fail", err)
+	}
+	if err := op.List(ctx, &corev1.NodeList{}); !apierrors.IsForbidden(err) {
+		t.Fatalf("listing Nodes did not give 403: %v", err)
+	}
+	slices := &discoveryv1.EndpointSliceList{}
+	if err := op.List(ctx, slices, client.InNamespace(ns), client.MatchingLabels{discoveryv1.LabelServiceName: "anything"}); err != nil || len(slices.Items) != 0 {
+		t.Fatalf("listing EndpointSlices failed (%v): the node-loss check would fail", err)
+	}
+	slice := &discoveryv1.EndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: "anything", Namespace: ns}, AddressType: discoveryv1.AddressTypeIPv4}
+	if err := op.Create(ctx, slice); !apierrors.IsForbidden(err) {
+		t.Fatalf("creating an EndpointSlice did not give 403: %v", err)
 	}
 	escalation := &rbacv1.Role{
 		ObjectMeta: metav1.ObjectMeta{Name: "escalation", Namespace: ns},

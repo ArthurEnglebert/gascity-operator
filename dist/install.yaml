@@ -1600,7 +1600,6 @@ rules:
   - ""
   resources:
   - nodes
-  - pods
   verbs:
   - get
 - apiGroups:
@@ -1636,6 +1635,12 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
+  - list
 - apiGroups:
   - gascity.com
   resources:
