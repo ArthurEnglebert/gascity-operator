@@ -92,10 +92,11 @@ example-city   Ready   True    v1.5.1   12m
 `phase` is `Pending`, `Seeding`, `Starting`, `Ready`, `Degraded` or `Failed`. Conditions: `Ready` (the city
 answers on the supervisor's route), `SupervisorRunning` (the agent says `gc supervisor run` is alive),
 `StoreReachable` (the operator opened a TCP connection to the Dolt Service; **it never restarts anything**),
-`SupervisorNodeLost` (the node under the supervisor Pod has not been `Ready` for 2 minutes, or that Pod is stuck
-terminating on a node that is not `Ready`: the phase is then `Degraded`, one `Warning` event is written, and both
-give the command that deletes the Pod by force, **to be run only if the node is really off**, since a second
-supervisor could otherwise write into the same volume; `docs/install.md`, "A lost node").
+`SupervisorNodeLost` (the node under the supervisor Pod has not been `Ready` for 2 minutes: the phase is then
+`Degraded`, one `Warning` event is written, and both give the command that deletes the Pod by force, **to be run
+only if the node is really off**, since a second supervisor could otherwise write into the same volume. The
+operator finds the node in the `EndpointSlice` of the city's Service and reads **no Pod**; `docs/install.md`,
+"A lost node").
 `status.gcVersion` is what `gc` reports, `status.lastError` is the last message the agent composed itself (for a city that does not open, or a `gc register` that fails, a bounded excerpt of the reason `gc` gives; the first also ends the message of `Ready`), and
 `status.supervisorRestarts` counts the restarts of `gc` by the agent (a start that fails only because another `gc supervisor run` held the place is not one). Command output (a failed `git clone`, for
 example) goes to the container's log, never to the status: `kubectl logs example-city-0 -c gc`.

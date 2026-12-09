@@ -86,15 +86,21 @@ The installation creates: the namespace `gascity-system`, the two CRDs, the oper
 ClusterRole, a leader-election Role, and the ClusterRole `gascity-supervisor`. **The operator's role has no right
 on Secrets or Roles**; it has `bind` on `gascity-supervisor` only, and binds that role to each city's
 supervisor ServiceAccount with a RoleBinding (it cannot create a Role that carries `pods/exec`: RBAC would refuse
-unless it held `pods/exec` itself). The operator's client does not cache Secrets, Pods or Nodes.
+unless it held `pods/exec` itself). **It has no right on Pods either**: it reads no Pod, so it cannot read the
+definition of a Pod, and the values written in clear in it. The operator's client does not cache Secrets, Pods,
+Nodes or EndpointSlices.
 
-**A right added for the `SupervisorNodeLost` condition** (section 6): `get`, and nothing else, on `pods` and on
-`nodes`. The operator reads the supervisor's Pod (`<city>-0`) by name, to know which node it is on and whether it
-is stuck terminating, and then that node by name, to know whether it is Ready. It cannot list or watch Pods or
-Nodes, and it cannot delete a Pod: the force deletion that the condition names is yours to make. The Pod it reads
-carries the values of `supervisor.env` that you wrote in clear; the operator puts none of it in the status or in an
-event. There is no watch on Nodes: the operator looks again every 15 seconds anyway, and the condition waits for a
-delay of minutes, so a watch would only save a few seconds. The delay is the operator's flag `--node-lost-after`
+**Two rights added for the `SupervisorNodeLost` condition** (section 6): `get` on `nodes`, and `list` on
+`endpointslices` (`discovery.k8s.io`), nothing else. The Service of the city (`<city>`, headless) publishes the
+address of the supervisor Pod whether it is ready or not, and Kubernetes writes in its `EndpointSlice` the name of
+the Pod and the name of its node: the operator reads the node there, and then that node by name, to know whether it
+is Ready. The names of slices are generated, so there is no `get` by name: `list` is the one verb that works, with
+the label of the Service, and the role is a ClusterRole, so the operator can list the slices of every namespace
+it is bound in. A slice holds the names and the addresses of Pods and of their nodes, and nothing of what a Pod
+runs: no environment, no command, no Secret. The operator cannot watch them, cannot write one, cannot read a Node
+list, and cannot delete a Pod: the force deletion that the condition names is yours to make. There is no watch
+on Nodes or on slices: the operator looks again every 15 seconds anyway, and the condition waits for a delay of
+minutes, so a watch would only save a few seconds. The delay is the operator's flag `--node-lost-after`
 (default `2m`; add it to `args` of the Deployment in `config/manager/manager.yaml`). It is a property of the
 cluster, not of a city, so it is not a field of the `City`.
 
@@ -533,10 +539,10 @@ kubectl -n example logs example-city-0 -c gc
   open). `SupervisorRunning`: `True`/`False` as the agent reports, `Unknown` when the agent cannot be read.
   `StoreReachable`: a bare TCP connection from the operator to the Dolt Service; **informational: nothing is ever
   restarted because of it**. `SupervisorNodeLost`: `True` when the node under the supervisor Pod has not been
-  `Ready` for the delay (`--node-lost-after`, 2 minutes by default), or when that Pod has been terminating past its
-  grace period on a node that is not `Ready`; `False` otherwise (reason `NodeNotLost`) and `Unknown` when the
-  operator cannot read the Pod or the node (reason `NodeUnknown`, with the error). It falls by itself when the
-  Pod is on a `Ready` node again, or gone. While it is `True` the phase is `Degraded` and `Ready` says
+  `Ready` for the delay (`--node-lost-after`, 2 minutes by default); `False` otherwise (reason `NodeNotLost`:
+  also while the Pod has no endpoint or no node yet) and `Unknown` when the operator cannot read the
+  `EndpointSlice`s or the node (reason `NodeUnknown`, with the error). It falls by itself when the Pod is on a
+  `Ready` node again, or gone. While it is `True` the phase is `Degraded` and `Ready` says
   `NodeLost`. See "A lost node" below.
 - **`status.lastError`**: a sentence the agent composed ("seed failed: git clone exited with code 128"). The
   command's own output, which may quote a URL, is in the container's log, with the user and password of URLs
@@ -605,7 +611,7 @@ kubectl -n example logs example-city-0 -c gc
 | a peer gets `421` from the API | it used a name that is not the Service's (an IP, an Ingress): use `<city>-api[.<namespace>[.svc]]` |
 | a peer's connection to the API times out | it matches no `peers` selector (check the labels of its Pod, and the namespace labels for a `namespaceSelector`), or `network.networkPolicy` is `false` and a policy of yours refuses it |
 | `Degraded`, `SupervisorNodeLost` is `True`, the Pod is `Terminating` or `Running` on a node that is `NotReady` | the node is gone and Kubernetes will not replace the Pod by itself: see "A lost node" below |
-| `SupervisorNodeLost` is `Unknown`, reason `NodeUnknown` | the operator cannot read the Pod or the node: its role is older than the check (`get` on `pods` and `nodes`, section 3), or the API server refused. The city is managed as before |
+| `SupervisorNodeLost` is `Unknown`, reason `NodeUnknown` | the operator cannot read the `EndpointSlice`s or the node: its role is older than the check (`list` on `endpointslices` and `get` on `nodes`, section 3), or the API server refused. The city is managed as before |
 | `SupervisorRunning` stays `Unknown` | the operator cannot read the agent: outside the cluster, or a NetworkPolicy between namespaces (the city's own lets the operator's namespace reach the agent's port; another policy of yours may not) |
 
 **A lost node.** A node that is switched off, or cut off from the cluster, takes the supervisor's Pod with it. A
@@ -627,6 +633,11 @@ Dolt and the sessions elsewhere). With the node confirmed off, the new Pod start
 in the exercise that led to this section, on the same volume. Kubernetes has a second way for a node known to be
 off, the taint `node.kubernetes.io/out-of-service` (`NoExecute`), which also detaches the volumes; the operator
 does not name it in the message.
+
+A Pod that is already being deleted on that node changes nothing to the rule: its endpoint stays in the
+`EndpointSlice` with the condition `terminating`, the node is the same, and the delay is the node's. A node whose
+object is gone is not called lost (Kubernetes deletes the Pods bound to a Node that no longer exists), nor is one
+that does not say since when it is not `Ready`.
 
 **What the operator does not do, yet.** It deletes nothing: no forced deletion of the Pod by itself, no recovery
 by itself, no lease. That is stage 2, behind a guard, and **not yet**. The same signal does not exist for the
