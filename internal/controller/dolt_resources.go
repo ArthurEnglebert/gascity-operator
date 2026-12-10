@@ -79,6 +79,8 @@ func DoltStatefulSet(dc *gascityv1alpha1.DoltCluster) *appsv1.StatefulSet {
 	template := corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{Labels: DoltLabels(dc.Name)},
 		Spec: corev1.PodSpec{
+			NodeSelector: dc.Spec.NodeSelector,
+			Tolerations:  dc.Spec.Tolerations,
 			SecurityContext: &corev1.PodSecurityContext{
 				RunAsNonRoot:        ptr.To(true),
 				RunAsUser:           ptr.To(int64(10001)),

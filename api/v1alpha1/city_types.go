@@ -279,6 +279,17 @@ type K8sSessionSpec struct {
 	// +optional
 	PriorityClassName string `json:"priorityClassName,omitempty"`
 
+	// NodeSelector of the session Pods, passed to gc as GC_K8S_NODE_SELECTOR.
+	// Empty means supervisor.nodeSelector: the Pods mount the city volume,
+	// which is ReadWriteOnce by default, so they go where the supervisor is.
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+
+	// Tolerations of the session Pods, passed to gc as GC_K8S_TOLERATIONS.
+	// Empty means supervisor.tolerations.
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
 	// ImagePullSecrets lets the session Pods pull their image from a private
 	// registry. gc sets none on the Pods it creates, so the operator puts them
 	// on the ServiceAccount the Pods run as (<city>-agent), and Kubernetes adds

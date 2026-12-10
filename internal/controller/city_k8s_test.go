@@ -94,6 +94,53 @@ func TestSessionVolumeOnlyWhenSessionsAreInPods(t *testing.T) {
 	}
 }
 
+// --- where the sessions' Pods run -----------------------------------------------
+
+func TestSessionPodsFollowTheSupervisorsPlacement(t *testing.T) {
+	tol := []corev1.Toleration{{Key: "gc-taint", Operator: corev1.TolerationOpEqual, Value: "true", Effect: corev1.TaintEffectNoSchedule}}
+
+	// Nothing asked anywhere: gc is told nothing.
+	env := stsEnv(podsCity())
+	for _, n := range []string{"GC_K8S_NODE_SELECTOR", "GC_K8S_TOLERATIONS"} {
+		if _, ok := env[n]; ok {
+			t.Errorf("%s is set while no placement is asked", n)
+		}
+	}
+
+	// The supervisor's placement is the default of the sessions'.
+	c := podsCity()
+	c.Spec.Supervisor.NodeSelector = map[string]string{"gc-taint": "true"}
+	c.Spec.Supervisor.Tolerations = tol
+	env = stsEnv(c)
+	if got := env["GC_K8S_NODE_SELECTOR"].Value; got != `{"gc-taint":"true"}` {
+		t.Fatalf("GC_K8S_NODE_SELECTOR = %s", got)
+	}
+	var gotTol []corev1.Toleration
+	if err := json.Unmarshal([]byte(env["GC_K8S_TOLERATIONS"].Value), &gotTol); err != nil || !reflect.DeepEqual(gotTol, tol) {
+		t.Fatalf("GC_K8S_TOLERATIONS = %s (%v)", env["GC_K8S_TOLERATIONS"].Value, err)
+	}
+
+	// The sessions' own placement wins.
+	c.Spec.Sessions.K8s.NodeSelector = map[string]string{"pool": "agents"}
+	c.Spec.Sessions.K8s.Tolerations = []corev1.Toleration{{Key: "agents", Operator: corev1.TolerationOpExists}}
+	env = stsEnv(c)
+	if got := env["GC_K8S_NODE_SELECTOR"].Value; got != `{"pool":"agents"}` {
+		t.Fatalf("GC_K8S_NODE_SELECTOR = %s", got)
+	}
+	if got := env["GC_K8S_TOLERATIONS"].Value; got != `[{"key":"agents","operator":"Exists"}]` {
+		t.Fatalf("GC_K8S_TOLERATIONS = %s", got)
+	}
+
+	// No session in a Pod: nothing is said.
+	c.Spec.Sessions.Provider = gascityv1alpha1.SessionProviderHybrid
+	env = stsEnv(c)
+	for _, n := range []string{"GC_K8S_NODE_SELECTOR", "GC_K8S_TOLERATIONS"} {
+		if _, ok := env[n]; ok {
+			t.Errorf("%s is set while no session runs in a Pod", n)
+		}
+	}
+}
+
 func TestMountCityVolumeCanBeTurnedOff(t *testing.T) {
 	c := podsCity()
 	c.Spec.Sessions.K8s.MountCityVolume = ptr.To(false)

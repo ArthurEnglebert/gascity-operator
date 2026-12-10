@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -84,6 +85,27 @@ func TestDoltStatefulSetShape(t *testing.T) {
 	}
 	if !strings.Contains(sts.Spec.Template.Spec.InitContainers[0].Command[2], "CREATE USER IF NOT EXISTS 'root'@'%'") {
 		t.Fatal("the init container must create root@%")
+	}
+	if ps := sts.Spec.Template.Spec; ps.NodeSelector != nil || ps.Tolerations != nil {
+		t.Fatalf("no placement asked, none given: %v %v", ps.NodeSelector, ps.Tolerations)
+	}
+}
+
+func TestDoltStatefulSetPlacement(t *testing.T) {
+	tol := []corev1.Toleration{{Key: "gc-taint", Operator: corev1.TolerationOpEqual, Value: "true", Effect: corev1.TaintEffectNoSchedule}}
+	dc := &gascityv1alpha1.DoltCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "main", Namespace: "example"},
+		Spec: gascityv1alpha1.DoltClusterSpec{
+			NodeSelector: map[string]string{"gc-taint": "true"},
+			Tolerations:  tol,
+		},
+	}
+	ps := DoltStatefulSet(dc).Spec.Template.Spec
+	if ps.NodeSelector["gc-taint"] != "true" || len(ps.NodeSelector) != 1 {
+		t.Fatalf("node selector = %v", ps.NodeSelector)
+	}
+	if !reflect.DeepEqual(ps.Tolerations, tol) {
+		t.Fatalf("tolerations = %+v", ps.Tolerations)
 	}
 }
 

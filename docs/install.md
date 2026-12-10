@@ -127,7 +127,8 @@ kubectl -n example wait --for=condition=Ready doltcluster/main --timeout=5m
 ```
 
 `DoltCluster.spec` (all optional): `version` (default `2.6.0`), `image` (default `dolthub/dolt`), `storage.size`
-(default `20Gi`) and `storage.storageClassName` (**immutable**), `resources`, `maxConnections` (default 500).
+(default `20Gi`) and `storage.storageClassName` (**immutable**), `resources`, `maxConnections` (default 500),
+`nodeSelector` and `tolerations` (for the Dolt Pod).
 
 > **Limit of stage 1.** The Dolt server is the reference manifest of Gas City: the `root@%` account **without a
 > password**, which is the account the `gc` of v1.5.1 and `main` can use. A NetworkPolicy lets only the Pods of the
@@ -163,6 +164,7 @@ spec:
 | `sessions.provider` | `Hybrid` (default) or `K8s`; `remoteMatch`; `k8s.image`, `resources`, `prebaked`, `priorityClassName`, `imagePullSecrets` (see section 3; default the supervisor's) |
 | `sessions.k8s.mountCityVolume` | default `true`: the sessions' Pods mount the city's volume on `/workspace` (see "The sessions' Pods") |
 | `sessions.k8s.volumeMounts` | more claims for the sessions' Pods: `claimName`, `mountPath`, `subPath`, `readOnly` |
+| `sessions.k8s.nodeSelector`, `tolerations` | where the sessions' Pods run; empty means the supervisor's (see "The sessions' Pods") |
 | `supervisor.api` | absent by default: the supervisor's API stays on the Pod's loopback. Set, it is opened to the listed peers (see "Letting another workload reach the city's API"): `allowMutations`, `verifyKeySecretRef`, `allowUnverified`, `peers` |
 | `network.networkPolicy` | default `true`: the operator makes the city's NetworkPolicies (see "NetworkPolicies") |
 | `network.egressAllowedCIDRs` | when set, limits what the city's Pods may connect to |
@@ -177,7 +179,7 @@ stops the sessions' Pods, reads no Secret, writes in the city directory only to 
 the supervisor's Pod. What the sessions' Pods need to know goes to `gc` by environment variables (all of them
 `GC_K8S_*`, which `supervisor.env` may not set), and what Kubernetes can do by itself is left to it.
 
-### The sessions' Pods: volume, user, owner
+### The sessions' Pods: volume, user, placement, owner
 
 This applies when sessions run as Pods (`sessions.provider: K8s`, or `Hybrid` with a `remoteMatch`). With `Hybrid`
 and no `remoteMatch`, `gc` creates no Pod and the operator passes nothing of what follows.
@@ -202,6 +204,9 @@ and no `remoteMatch`, `gc` creates no Pod and the operator passes nothing of wha
   `supervisor.env` with it: `gc` refuses it next to an explicit user. With an `fsGroup`, the operator also passes
   `GC_K8S_FS_GROUP_CHANGE_POLICY=OnRootMismatch` (the policy of the supervisor's Pod), for the reason given under
   "The city volume: access mode" below.
+- **The placement** (`GC_K8S_NODE_SELECTOR`, `GC_K8S_TOLERATIONS`). `sessions.k8s.nodeSelector` and
+  `sessions.k8s.tolerations`, or, when they are empty, the supervisor's: with a `ReadWriteOnce` city volume, the
+  sessions' Pods must run where the supervisor is. Nothing is passed when neither is set.
 - **The owner** (`GC_K8S_OWNER_REFERENCE`). The operator passes the `City` as the owner of every session Pod (its
   `apiVersion`, `kind`, `name` and `uid`; the reference is not a controller and does not block deletion). The owner
   is the `City` and not the supervisor's Pod, which is replaced at every restart and whose sessions must outlive it.
@@ -230,9 +235,9 @@ has not been tried on a cluster.
 - **`ReadWriteOnce`**: the volume is attached to one node. The supervisor's Pod and every session Pod that mounts
   the city volume must run **on that node**; a session Pod that the scheduler places elsewhere stays in `ContainerCreating`
   (`Multi-Attach error` or `FailedAttachVolume` in its events; with a volume that is bound to a node, such as a
-  local-path one, the Pod follows the volume instead). Fine for a single-node cluster (k3s on one machine) or when you pin the
-  sessions to the supervisor's node with a `nodeSelector`; the operator has no field for the sessions' placement
-  (the `city.toml` has `[session.k8s]` for that).
+  local-path one, the Pod follows the volume instead). Fine for a single-node cluster (k3s on one machine) or when the
+  sessions run on the supervisor's node: they take the supervisor's `nodeSelector` and `tolerations` unless
+  `sessions.k8s` sets its own.
 - **`ReadWriteMany`**: Pods on any node may mount it. You need it as soon as sessions run on other nodes than the
   supervisor, and a `storageClassName` that provides it (NFS, CephFS and the like).
 

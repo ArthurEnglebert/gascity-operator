@@ -69,6 +69,14 @@ type DoltClusterSpec struct {
 	// +kubebuilder:validation:Minimum=10
 	// +optional
 	MaxConnections int32 `json:"maxConnections,omitempty"`
+
+	// NodeSelector of the Dolt Pod.
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
+
+	// Tolerations of the Dolt Pod.
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 }
 
 // DoltClusterStatus is the observed state of a DoltCluster.
